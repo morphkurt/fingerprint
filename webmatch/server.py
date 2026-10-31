@@ -18,6 +18,8 @@ AFP_DB = os.environ.get("AFP_DB",      f"{HOME}/audio_fingerprint/afp_db")
 DB     = os.environ.get("AFP_MUSIC_DB",f"{HOME}/audio_fingerprint/music.db")
 CERT   = os.environ.get("WEBMATCH_CERT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cert.pem"))
 KEY    = os.environ.get("WEBMATCH_KEY",  os.path.join(os.path.dirname(os.path.abspath(__file__)), "key.pem"))
+SCAN   = os.environ.get("AFP_SCAN",  f"{HOME}/audio_fingerprint/afp_scan.py")
+PL_DB  = os.environ.get("AFP_PL_DB", f"{HOME}/audio_fingerprint/music_pl.db")
 HOP    = round(1024 * 0.5) / 11025      # seconds per STFT hop
 
 PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
@@ -48,7 +50,11 @@ PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
   <div>drag &amp; drop an audio file — or click to pick</div>
   <input id=file type=file accept="audio/*,video/*" hidden>
 </div>
-<button id=mic>🎤 Listen (8s)</button>
+<div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center">
+  <button id=mic>🎤 Listen (8s)</button>
+  <button id=scan style="background:#8957e5">🎛️ Identify a mix</button>
+</div>
+<input id=mixfile type=file accept="audio/*,video/*" hidden>
 <div id=out></div>
 <script>
 const out=document.getElementById('out'), drop=document.getElementById('drop'),
@@ -111,6 +117,37 @@ mic.onclick=async()=>{
     setTimeout(()=>rec.stop(),8000);
   }catch(e){show('<span class=err>mic blocked: '+e+' (needs https/secure context)</span>')}
 };
+
+// --- mix scan: decode the WHOLE file to a compact mono 11025 WAV, POST to /scan ---
+const scan=document.getElementById('scan'), mixfile=document.getElementById('mixfile');
+async function fileToMonoWav(f,sr){
+  const ac=new (window.AudioContext||window.webkitAudioContext)();
+  const audio=await ac.decodeAudioData(await f.arrayBuffer()); ac.close();
+  const off=new OfflineAudioContext(1,Math.ceil(audio.duration*sr),sr);
+  const s=off.createBufferSource(); s.buffer=audio; s.connect(off.destination); s.start();
+  const r=await off.startRendering();
+  return encodeWav(r.getChannelData(0),sr);
+}
+function fmt(t){return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')}
+function renderTracklist(j){
+  if(!j.tracks||!j.tracks.length) return show('<span class=none>no songs identified</span>');
+  let h='<div class=meta>'+j.tracks.length+' songs in '+fmt(j.duration)+'</div><div style="text-align:left;margin-top:10px">';
+  for(const s of j.tracks){
+    const tempo=(s.tempo!=null&&s.tempo!==0)?' <span class=meta>[tempo '+(s.tempo>0?'+':'')+s.tempo+'%]</span>':'';
+    h+='<div style="padding:4px 0;border-bottom:1px solid #21262d">'+
+       '<span class=meta>'+fmt(s.start)+'</span> &nbsp; '+s.title+tempo+'</div>';
+  }
+  show(h+'</div>');
+}
+scan.onclick=()=>mixfile.click();
+mixfile.onchange=async e=>{
+  const f=e.target.files[0]; if(!f) return;
+  show('<span class=spin>decoding mix…</span>');
+  let blob; try{blob=await fileToMonoWav(f,11025);}catch(err){return show('<span class=err>decode failed: '+err+'</span>')}
+  show('<span class=spin>scanning for songs… (a couple of minutes on a large library)</span>');
+  try{const r=await fetch('/scan',{method:'POST',body:blob});renderTracklist(await r.json());}
+  catch(err){show('<span class=err>'+err+'</span>')}
+};
 </script></body></html>"""
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -130,10 +167,11 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(404, "{}")
 
     def do_POST(self):
-        if self.path != "/match":
+        path = self.path.split("?")[0]
+        if path not in ("/match", "/scan"):
             return self._send(404, "{}")
         n = int(self.headers.get("Content-Length", 0))
-        if not n or n > 50_000_000:
+        if not n or n > 300_000_000:
             return self._send(400, json.dumps({"error": "bad size"}))
         data = self.rfile.read(n)
         src = tempfile.NamedTemporaryFile(suffix=".bin", delete=False); src.write(data); src.close()
@@ -141,7 +179,14 @@ class H(http.server.BaseHTTPRequestHandler):
         try:
             subprocess.run([FF, "-hide_banner", "-loglevel", "error", "-vn", "-i", src.name,
                             "-af", f"afingerprint=filename={jl}", "-f", "null", "/dev/null"],
-                           check=True, timeout=120)
+                           check=True, timeout=300)
+            if path == "/scan":
+                cmd = ["python3", SCAN, DB, jl, "--json", "--window", "20", "--step", "10"]
+                # tempo fallback is slow (per-window tmatch) — opt in via /scan?tempo=1
+                if "tempo=1" in self.path and os.path.exists(PL_DB):
+                    cmd += ["--tempo", PL_DB]
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=1800).stdout.strip()
+                return self._send(200, out or json.dumps({"duration": 0, "tracks": []}))
             out = subprocess.run([AFP_DB, "lookup", DB, jl, str(HOP)],
                                  capture_output=True, text=True, timeout=120).stdout.strip()
         except Exception as e:
