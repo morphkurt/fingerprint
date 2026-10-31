@@ -1,0 +1,79 @@
+#!/bin/bash
+# afp_zophar - enroll a zophar.net music album into the fingerprint DB.
+#
+#   afp_zophar <db> <zophar-album-url> [more-urls ...]
+#
+# Zophar album pages link the MP3s directly, so for each track we download,
+# fingerprint with af_afingerprint, ingest the landmarks, then DELETE the audio
+# (only fingerprints are kept). Already-enrolled tracks are skipped (resumable),
+# requests are rate-limited, and a per-run cap makes it trickle.
+#
+# Env: FFMPEG, AFP_DB, AFP_DELAY (sec between requests, default 2),
+#      AFP_MAXTRACKS (per-run cap, 0 = unlimited; default 0),
+#      AFP_KEEP (1 = keep MP3s; default 0 = delete).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+AFP_DB="${AFP_DB:-$HERE/afp_db}"
+DELAY="${AFP_DELAY:-2}"
+MAXTRACKS="${AFP_MAXTRACKS:-0}"
+KEEP="${AFP_KEEP:-0}"
+UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+
+[ $# -ge 2 ] || { echo "usage: $(basename "$0") <db> <zophar-album-url>..." >&2; exit 2; }
+DB="$1"; shift
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/afp_zophar.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+sq() { printf "%s" "$1" | sed "s/'/''/g"; }
+enrolled() { local c; c="$(sqlite3 "$DB" "SELECT count(*) FROM tracks WHERE video_id='$(sq "$1")';" 2>/dev/null || echo 0)"; [ "${c:-0}" -gt 0 ]; }
+
+done_tracks=0
+for album in "$@"; do
+    slug="$(printf '%s' "$album" | sed -n 's#.*/music/[^/]*/\([^/?]*\).*#\1#p')"
+    [ -n "$slug" ] || { echo "skip (not a zophar album url): $album" >&2; continue; }
+    echo "== album: $slug ==" >&2
+
+    curl -sL -A "$UA" "$album" -o "$tmp/album.html"
+    # parse the table: pair each track's title column with its download URL
+    python3 - "$tmp/album.html" > "$tmp/tracks.tsv" <<'PY' || true
+import sys,re,html
+h=open(sys.argv[1],encoding='utf-8',errors='replace').read()
+for name,url in re.findall(r'class="name">(.*?)</td>.*?class="download"><a href="(https://fi\.zophar\.net/soundfiles/[^"]+\.mp3)"', h, re.S):
+    name=html.unescape(re.sub('<[^>]+>','',name)).strip()
+    print(url+"\t"+name)
+PY
+    n=$(wc -l < "$tmp/tracks.tsv" | tr -d ' ')
+    echo "   $n track(s)" >&2
+    [ "$n" -gt 0 ] || { echo "   (no tracks — page blocked/empty or layout changed)" >&2; continue; }
+
+    while IFS=$'\t' read -r url tname; do
+        [ -n "$url" ] || continue
+        [ "$MAXTRACKS" -ne 0 ] && [ "$done_tracks" -ge "$MAXTRACKS" ] && { echo "reached per-run cap ($MAXTRACKS)" >&2; exit 0; }
+
+        # title column is authoritative; fall back to the filename only if empty
+        if [ -z "$tname" ]; then
+            tname="$(basename "$url" .mp3 | python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.stdin.read().strip()))')"
+        fi
+        disp="$slug / $tname"; vid="$url"
+        if enrolled "$vid"; then echo "   skip (have): $tname" >&2; continue; fi
+
+        sleep "$DELAY"
+        mp3="$tmp/track.mp3"; jl="$tmp/track.jsonl"
+        curl -sL -A "$UA" "$url" -o "$mp3"
+        if ! "$FFMPEG" -hide_banner -loglevel error -vn -i "$mp3" \
+                -af "afingerprint=filename=$jl" -f null /dev/null 2>/dev/null; then
+            echo "   fingerprint fail: $tname" >&2; rm -f "$mp3" "$jl"; continue
+        fi
+        lc="$(wc -l < "$jl" | tr -d ' ')"
+        "$AFP_DB" ingest "$DB" "$jl" zophar "$vid" "$disp" >/dev/null 2>&1
+        [ "$KEEP" = "1" ] || rm -f "$mp3"
+        rm -f "$jl"
+        done_tracks=$((done_tracks+1))
+        echo "   + $tname  ($lc landmarks)" >&2
+    done < "$tmp/tracks.tsv"
+done
+
+echo "enrolled $done_tracks new track(s) this run" >&2
+sqlite3 "$DB" "SELECT 'db now: '||count(*)||' tracks' FROM tracks;"

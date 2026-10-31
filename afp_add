@@ -1,0 +1,48 @@
+#!/bin/bash
+# afp_add - enroll (train) a song into the fingerprint DB.
+#
+#   afp_add <db> <audiofile> ["Artist - Title"]
+#
+# Fingerprints the file with af_afingerprint and ingests the landmarks. If no
+# name is given it is taken from the file's title/artist tags, else the
+# filename. Re-adding the same name replaces the old entry (no duplicates).
+# Video streams are ignored (-vn), so YouTube .webm files work directly.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+FFPROBE="${FFPROBE:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffprobe}"
+AFP_DB="${AFP_DB:-$HERE/afp_db}"
+
+if [ $# -lt 2 ]; then
+    echo "usage: $(basename "$0") <db> <audiofile> [\"Artist - Title\"]" >&2
+    exit 2
+fi
+
+DB="$1"; SRC="$2"; NAME="${3:-}"
+[ -f "$SRC" ] || { echo "no such file: $SRC" >&2; exit 1; }
+
+# derive a name from tags, then filename, if none supplied
+if [ -z "$NAME" ]; then
+    artist="$("$FFPROBE" -v error -show_entries format_tags=artist -of default=nw=1:nk=1 "$SRC" 2>/dev/null | head -1)"
+    title="$( "$FFPROBE" -v error -show_entries format_tags=title  -of default=nw=1:nk=1 "$SRC" 2>/dev/null | head -1)"
+    if [ -n "$title" ]; then
+        NAME="${artist:+$artist - }$title"
+    else
+        NAME="$(basename "$SRC")"; NAME="${NAME%.*}"
+    fi
+fi
+
+tmp="$(mktemp "${TMPDIR:-/tmp}/afp_add.XXXXXX").jsonl"
+trap 'rm -f "$tmp"' EXIT
+
+"$FFMPEG" -hide_banner -loglevel error -vn -i "$SRC" \
+    -af "afingerprint=filename=$tmp" -f null /dev/null
+
+# video_id = absolute file path (stable, unique). Replace any existing entry
+# for this file, then ingest with the new schema.
+VID="$(cd "$(dirname "$SRC")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$SRC")")"
+VID="${VID:-$SRC}"
+vesc="$(printf "%s" "$VID" | sed "s/'/''/g")"
+sqlite3 "$DB" "DELETE FROM fingerprints WHERE track_id IN (SELECT id FROM tracks WHERE video_id='$vesc'); DELETE FROM tracks WHERE video_id='$vesc';" 2>/dev/null || true
+"$AFP_DB" ingest "$DB" "$tmp" local "$VID" "$NAME"

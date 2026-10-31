@@ -1,0 +1,79 @@
+#!/bin/bash
+# afp_listen - capture the mic and identify what's playing against a DB.
+#
+#   afp_listen [db] [max-seconds]
+#
+# Records one continuous stream from an avfoundation audio device (macOS) and
+# re-checks it every few seconds, stopping early as soon as the match crosses a
+# high-confidence vote threshold (like Shazam locking on). Only recordings
+# already enrolled in the DB can match. Needs microphone permission.
+#
+# Env: FFMPEG, AFP_DB, AFP_MIC (mic name), AFP_DEV (":N" raw index),
+#      AFP_STOP (early-stop vote threshold, default 50),
+#      AFP_STEP (poll interval seconds, default 4).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+AFP_DB="${AFP_DB:-$HERE/afp_db}"
+MIC_NAME="${AFP_MIC:-MacBook Air Microphone}"
+STOP="${AFP_STOP:-50}"
+STEP="${AFP_STEP:-4}"
+
+DB="${1:-$HERE/sm64.db}"
+MAX="${2:-25}"
+
+SIZE=1024; OVERLAP=0.5; RATE=11025
+HOPSEC="$(python3 -c "print(round($SIZE*(1-$OVERLAP))/$RATE)")"
+
+# resolve the avfoundation audio index by name (indices drift)
+if [ -n "${AFP_DEV:-}" ]; then
+    DEV="$AFP_DEV"
+else
+    idx="$("$FFMPEG" -hide_banner -f avfoundation -list_devices true -i "" 2>&1 \
+        | sed -n "s/.*\[\([0-9][0-9]*\)\] ${MIC_NAME}\$/\1/p" | tail -1)"
+    [ -z "$idx" ] && { echo "mic '$MIC_NAME' not found; run: $FFMPEG -f avfoundation -list_devices true -i \"\"" >&2; exit 1; }
+    DEV=":$idx"
+fi
+
+RAW="$(mktemp "${TMPDIR:-/tmp}/afp_listen.XXXXXX").raw"
+JSONL="${RAW%.raw}.jsonl"
+CAP_PID=""
+cleanup() { [ -n "$CAP_PID" ] && kill "$CAP_PID" 2>/dev/null || true; rm -f "$RAW" "$JSONL"; }
+trap cleanup EXIT
+
+check() {   # fingerprint whatever is captured so far, return the lookup line
+    "$FFMPEG" -hide_banner -loglevel error -f s16le -ar "$RATE" -ac 1 -i "$RAW" \
+        -af "afingerprint=filename=$JSONL:size=$SIZE:overlap=$OVERLAP:rate=$RATE" \
+        -f null /dev/null 2>/dev/null || true
+    "$AFP_DB" lookup "$DB" "$JSONL" "$HOPSEC" 2>/dev/null || echo "no match (0 landmarks hit)"
+}
+
+echo "listening up to ${MAX}s on '$DEV' (stop at >=${STOP} votes) ..." >&2
+
+# one continuous capture to headerless PCM so we can read it while it grows
+"$FFMPEG" -hide_banner -loglevel error -f avfoundation -i "$DEV" -t "$MAX" \
+    -f s16le -ar "$RATE" -ac 1 "$RAW" 2>/dev/null &
+CAP_PID=$!
+
+line="no match (0 landmarks hit)"
+while kill -0 "$CAP_PID" 2>/dev/null; do
+    sleep "$STEP"
+    [ -s "$RAW" ] || continue
+    line="$(check)"
+    votes="$(printf '%s' "$line" | sed -n 's/.*votes=\([0-9]*\).*/\1/p')"
+    echo "  …${votes:-0} votes" >&2
+    if [ "${votes:-0}" -ge "$STOP" ]; then
+        kill "$CAP_PID" 2>/dev/null || true
+        echo "locked on (>=${STOP} votes)" >&2
+        break
+    fi
+done
+wait "$CAP_PID" 2>/dev/null || true
+CAP_PID=""
+
+# if we never crossed the threshold, do one last check on the full capture
+votes="$(printf '%s' "$line" | sed -n 's/.*votes=\([0-9]*\).*/\1/p')"
+[ "${votes:-0}" -lt "$STOP" ] && line="$(check)"
+
+printf '%s\n' "$line"

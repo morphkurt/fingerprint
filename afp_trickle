@@ -1,0 +1,89 @@
+#!/bin/bash
+# afp_trickle - incrementally enroll khinsider albums into the fingerprint DB.
+#
+#   afp_trickle <db> <album-url> [album-url ...]
+#   afp_trickle <db> --from albums.txt      # one album URL per line
+#
+# For each album: fetch its track list, and for each track download the MP3,
+# fingerprint it with af_afingerprint, ingest the landmarks, then DELETE the
+# audio (only the fingerprints are kept). Already-enrolled tracks are skipped,
+# so runs are resumable. Requests are rate-limited; a per-run cap makes it
+# trickle rather than hammer.
+#
+# Env: FFMPEG, AFP_DB, AFP_DELAY (sec between net requests, default 2),
+#      AFP_MAXTRACKS (per-run cap, 0 = unlimited; default 25),
+#      AFP_KEEP (1 = keep the downloaded MP3s; default 0 = delete).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+AFP_DB="${AFP_DB:-$HERE/afp_db}"
+DELAY="${AFP_DELAY:-2}"
+MAXTRACKS="${AFP_MAXTRACKS:-25}"
+KEEP="${AFP_KEEP:-0}"
+UA="Mozilla/5.0"
+HOST="https://downloads.khinsider.com"
+
+[ $# -ge 2 ] || { echo "usage: $(basename "$0") <db> <album-url>... | <db> --from file" >&2; exit 2; }
+DB="$1"; shift
+
+albums=()
+if [ "$1" = "--from" ]; then
+    [ -f "${2:-}" ] || { echo "no such file: ${2:-}" >&2; exit 1; }
+    while IFS= read -r l; do [ -n "$l" ] && albums+=("$l"); done < "$2"
+else
+    albums=("$@")
+fi
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/afp_trickle.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+sq() { printf "%s" "$1" | sed "s/'/''/g"; }        # sqlite single-quote escape
+enrolled() { local c; c="$(sqlite3 "$DB" "SELECT count(*) FROM tracks WHERE video_id='$(sq "$1")';" 2>/dev/null || echo 0)"; [ "${c:-0}" -gt 0 ]; }
+
+done_tracks=0
+for album in "${albums[@]}"; do
+    slug="$(printf '%s' "$album" | sed -n 's#.*/album/\([^/?]*\).*#\1#p')"
+    [ -n "$slug" ] || { echo "skip (not an album url): $album" >&2; continue; }
+    echo "== album: $slug ==" >&2
+
+    curl -sL -A "$UA" "$album" -o "$tmp/album.html"
+    # pretty album title (falls back to slug)
+    title="$(sed -n 's#.*<h2>\(.*\)</h2>.*#\1#p' "$tmp/album.html" | head -1)"
+    [ -n "$title" ] || title="$slug"
+
+    # track page paths for THIS album only
+    grep -oE "/game-soundtracks/album/${slug}/[^\"]+\.mp3" "$tmp/album.html" | sort -u > "$tmp/paths.txt" || true
+
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ "$MAXTRACKS" -ne 0 ] && [ "$done_tracks" -ge "$MAXTRACKS" ] && { echo "reached per-run cap ($MAXTRACKS)" >&2; exit 0; }
+
+        raw="$(basename "$p" .mp3)"
+        tname="$(printf '%s' "$raw" | python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.stdin.read().strip()))')"
+        disp="$title / $tname"
+
+        if enrolled "$p"; then echo "  skip (have): $tname" >&2; continue; fi
+
+        sleep "$DELAY"
+        curl -sL -A "$UA" "$HOST$p" -o "$tmp/page.html"
+        url="$(grep -oE 'https?://[^"]+\.mp3' "$tmp/page.html" | sort -u | head -1)"
+        [ -n "$url" ] || { echo "  no media url: $tname" >&2; continue; }
+
+        sleep "$DELAY"
+        mp3="$tmp/track.mp3"; jl="$tmp/track.jsonl"
+        curl -sL -A "$UA" "$url" -o "$mp3"
+        if ! "$FFMPEG" -hide_banner -loglevel error -vn -i "$mp3" \
+                -af "afingerprint=filename=$jl" -f null /dev/null 2>/dev/null; then
+            echo "  fingerprint fail: $tname" >&2; rm -f "$mp3" "$jl"; continue
+        fi
+        lc="$(wc -l < "$jl" | tr -d ' ')"
+        "$AFP_DB" ingest "$DB" "$jl" khinsider "$p" "$disp" >/dev/null 2>&1
+        [ "$KEEP" = "1" ] || rm -f "$mp3"
+        rm -f "$jl"
+        done_tracks=$((done_tracks+1))
+        echo "  + $tname  ($lc landmarks)" >&2
+    done < "$tmp/paths.txt"
+done
+
+echo "enrolled $done_tracks new track(s) this run" >&2
+sqlite3 "$DB" "SELECT 'db now: '||count(*)||' tracks' FROM tracks;"

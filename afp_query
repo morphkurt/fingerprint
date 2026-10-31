@@ -1,0 +1,41 @@
+#!/bin/bash
+# afp_query - identify an audio file against a fingerprint DB.
+#
+#   afp_query <db> <audiofile> [start] [duration]
+#
+# Fingerprints the (optionally trimmed) audio with af_afingerprint, looks it up,
+# and prints the matching track and the offset into that track where the query
+# begins. Video streams are ignored (-vn), so YouTube .webm files work directly.
+#
+# Env overrides: FFMPEG, AFP_DB (the afp_db binary), AFP_SIZE/AFP_OVERLAP/AFP_RATE.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+AFP_DB="${AFP_DB:-$HERE/afp_db}"
+
+SIZE="${AFP_SIZE:-1024}"
+OVERLAP="${AFP_OVERLAP:-0.5}"
+RATE="${AFP_RATE:-11025}"
+
+if [ $# -lt 2 ]; then
+    echo "usage: $(basename "$0") <db> <audiofile> [start] [duration]" >&2
+    exit 2
+fi
+
+DB="$1"; SRC="$2"; START="${3:-}"; DUR="${4:-}"
+
+[ -f "$DB" ]  || { echo "no such db: $DB"   >&2; exit 1; }
+[ -f "$SRC" ] || { echo "no such file: $SRC" >&2; exit 1; }
+
+# hop duration in seconds, matching the filter's analysis grid
+HOPSEC="$(python3 -c "print(round($SIZE*(1-$OVERLAP))/$RATE)")"
+
+# -ss before -i = fast seek; only added when a start is given
+SEEK=(); [ -n "$START" ] && SEEK=(-ss "$START")
+TRIM=(); [ -n "$DUR" ]   && TRIM=(-t "$DUR")
+
+"$FFMPEG" -hide_banner -loglevel error ${SEEK[@]+"${SEEK[@]}"} ${TRIM[@]+"${TRIM[@]}"} -vn -i "$SRC" \
+    -af "afingerprint=filename=/dev/stdout:size=$SIZE:overlap=$OVERLAP:rate=$RATE" \
+    -f null /dev/null 2>/dev/null \
+  | "$AFP_DB" lookup "$DB" - "$HOPSEC"

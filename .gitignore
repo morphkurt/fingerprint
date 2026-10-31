@@ -1,0 +1,28 @@
+# databases + derived fingerprint data
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+
+# audio / media (fingerprint-only: we never commit the music)
+*.webm
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.mp4
+*.opus
+
+# compiled binaries (built via `make`)
+/afp_db
+/afp_pl
+/chroma_match
+
+# bulk working dirs
+sm64/
+chroma/
+
+# logs / temp
+*.log
+*.o
+.DS_Store

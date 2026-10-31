@@ -1,0 +1,51 @@
+#!/bin/bash
+# afp_mixtest - robustness test: embed a KNOWN enrolled recording inside a host
+# video's audio (overlay, not replace), optionally under added white noise, then
+# verify the fingerprinter still detects it at the correct offset.
+#
+#   afp_mixtest <db> <host-url> <song-video-id> [embed_sec] [noise_amp] [clip_start] [clip_dur]
+#
+# defaults: embed_sec=107  noise_amp=0  clip_start=60  clip_dur=20
+#
+# Builds:  mix = [full host audio]  +  [song clip delayed to embed_sec]  +  [white noise @ noise_amp]
+# then matches the embed window (should hit the song) and a host-only window
+# (control, should be noise). Levels are summed (amix normalize=0), so the song
+# plays *on top of* the host rather than replacing it.
+#
+# Env: FFMPEG, AFP_QUERY (the afp_query wrapper), YTDLP.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+AFP_QUERY="${AFP_QUERY:-$HERE/afp_query}"
+YTDLP="${YTDLP:-yt-dlp}"
+
+[ $# -ge 3 ] || { echo "usage: $(basename "$0") <db> <host-url> <song-video-id> [embed_sec] [noise_amp] [clip_start] [clip_dur]" >&2; exit 2; }
+DB="$1"; HOST="$2"; SONG="$3"
+EMBED="${4:-107}"; NOISE="${5:-0}"; CSTART="${6:-60}"; CDUR="${7:-20}"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/afp_mixtest.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+echo "downloading host + song ..." >&2
+"$YTDLP" -f bestaudio/best -x --audio-format mp3 --no-playlist --no-warnings -q -o "$tmp/host.%(ext)s" "$HOST" 2>/dev/null
+"$YTDLP" -f bestaudio/best -x --audio-format mp3 --no-playlist --no-warnings -q -o "$tmp/song.%(ext)s" "https://www.youtube.com/watch?v=$SONG" 2>/dev/null
+"$FFMPEG" -hide_banner -loglevel error -ss "$CSTART" -t "$CDUR" -i "$tmp/song.mp3" "$tmp/clip.wav"
+
+EMBMS=$((EMBED * 1000))
+# mix: host[h] + song delayed to embed_sec[s] + white noise[n], summed (no normalize)
+"$FFMPEG" -hide_banner -loglevel error \
+    -i "$tmp/host.mp3" -i "$tmp/clip.wav" -f lavfi -i "anoisesrc=d=100000:c=white:a=$NOISE" \
+    -filter_complex "\
+[0:a]aformat=sample_rates=44100:channel_layouts=mono[h];\
+[1:a]aformat=sample_rates=44100:channel_layouts=mono,adelay=$EMBMS[s];\
+[2:a]aformat=sample_rates=44100:channel_layouts=mono[n];\
+[h][s][n]amix=inputs=3:duration=first:normalize=0" \
+    -ar 44100 -ac 1 "$tmp/mix.wav"
+
+echo "host=$HOST"
+echo "song=$SONG embedded at ${EMBED}s (its ${CSTART}..$((CSTART + CDUR))s), noise_amp=$NOISE"
+echo "=== match at embed window (expect the song) ==="
+"$AFP_QUERY" "$DB" "$tmp/mix.wav" "$EMBED" "$CDUR"
+echo "=== control: host-only window t=0 (expect no match) ==="
+"$AFP_QUERY" "$DB" "$tmp/mix.wav" 0 "$CDUR"

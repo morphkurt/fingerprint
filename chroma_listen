@@ -1,0 +1,91 @@
+#!/bin/bash
+# chroma_listen - capture the mic and identify the SONG (any performance) via
+# the chroma/Qmax pipeline (Method 2).
+#
+#   chroma_listen [refdir] [max-seconds]
+#
+# Records one continuous stream, and every few seconds extracts a chromagram
+# and ranks it against every reference chromagram in <refdir> with chroma_match.
+# Unlike the hash mic flow, this can match a different performance of the same
+# song (cover/live), not just the exact enrolled recording.
+#
+# Confidence here is the MARGIN between the best and second-best reference
+# (Qmax similarity is not calibrated), so it locks on when the leader pulls
+# clearly ahead.
+#
+# Env: FFMPEG, AFP_MIC, AFP_DEV, CM (chroma_match binary),
+#      CL_FLOOR (min best sim, default 0.32), CL_MARGIN (best-2nd, default 0.08),
+#      CL_STEP (poll seconds, default 5).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+CM="${CM:-$HERE/chroma_match}"
+MIC_NAME="${AFP_MIC:-MacBook Air Microphone}"
+FLOOR="${CL_FLOOR:-0.32}"
+MARGIN="${CL_MARGIN:-0.08}"
+STEP="${CL_STEP:-5}"
+
+REFDIR="${1:-$HERE/chroma}"
+MAX="${2:-30}"
+
+SIZE=4096; OVERLAP=0.5; RATE=22050; AVG=5
+
+# resolve mic index by name (indices drift)
+if [ -n "${AFP_DEV:-}" ]; then
+    DEV="$AFP_DEV"
+else
+    idx="$("$FFMPEG" -hide_banner -f avfoundation -list_devices true -i "" 2>&1 \
+        | sed -n "s/.*\[\([0-9][0-9]*\)\] ${MIC_NAME}\$/\1/p" | tail -1)"
+    [ -z "$idx" ] && { echo "mic '$MIC_NAME' not found" >&2; exit 1; }
+    DEV=":$idx"
+fi
+
+# reference chromagrams (full-song .jsonl in refdir)
+refs=()
+for f in "$REFDIR"/*.jsonl; do [ -e "$f" ] && refs+=("$f"); done
+[ "${#refs[@]}" -gt 0 ] || { echo "no reference chromagrams in $REFDIR" >&2; exit 1; }
+
+RAW="$(mktemp "${TMPDIR:-/tmp}/chroma_listen.XXXXXX").raw"
+Q="$(mktemp "${TMPDIR:-/tmp}/chroma_query.XXXXXX").jsonl"   # kept outside refdir so it isn't a ref
+CAP_PID=""
+cleanup() { [ -n "$CAP_PID" ] && kill "$CAP_PID" 2>/dev/null || true; rm -f "$RAW" "$Q"; }
+trap cleanup EXIT
+
+rank() {   # extract chroma from capture-so-far, print chroma_match's sorted lines
+    "$FFMPEG" -hide_banner -loglevel error -f s16le -ar "$RATE" -ac 1 -i "$RAW" \
+        -af "achroma=filename=$Q:size=$SIZE:overlap=$OVERLAP:rate=$RATE:avg=$AVG" \
+        -f null /dev/null 2>/dev/null || true
+    [ -s "$Q" ] || return 0
+    "$CM" "$Q" "${refs[@]}" 2>/dev/null | grep '^  sim='
+}
+
+echo "listening up to ${MAX}s on '$DEV' vs ${#refs[@]} refs (lock when margin>=${MARGIN}) ..." >&2
+
+"$FFMPEG" -hide_banner -loglevel error -f avfoundation -i "$DEV" -t "$MAX" \
+    -f s16le -ar "$RATE" -ac 1 "$RAW" 2>/dev/null &
+CAP_PID=$!
+
+out=""
+while kill -0 "$CAP_PID" 2>/dev/null; do
+    sleep "$STEP"
+    [ -s "$RAW" ] || continue
+    out="$(rank)"
+    [ -n "$out" ] || continue
+    b1="$(printf '%s\n' "$out" | sed -n '1s/.*sim=\([0-9.]*\).*/\1/p')"
+    b2="$(printf '%s\n' "$out" | sed -n '2s/.*sim=\([0-9.]*\).*/\1/p')"
+    name1="$(printf '%s\n' "$out" | sed -n '1s#.*/\([^/]*\)\.jsonl#\1#p')"
+    gap="$(python3 -c "print(round(${b1:-0}-${b2:-0},4))")"
+    echo "  leader=${name1:-?} sim=${b1:-?} margin=${gap}" >&2
+    if python3 -c "import sys; sys.exit(0 if (${b1:-0}>=$FLOOR and ${gap}>=$MARGIN) else 1)"; then
+        kill "$CAP_PID" 2>/dev/null || true
+        echo "locked on (margin>=${MARGIN})" >&2
+        break
+    fi
+done
+wait "$CAP_PID" 2>/dev/null || true
+CAP_PID=""
+
+[ -n "$out" ] || out="$(rank)"
+echo "=== ranking ==="
+printf '%s\n' "$out" | head -5

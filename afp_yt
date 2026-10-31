@@ -1,0 +1,74 @@
+#!/bin/bash
+# afp_yt - enroll audio from YouTube (or any yt-dlp-supported site) into the DB.
+#
+#   afp_yt <db> <url> [more urls / playlist urls ...]
+#
+# For each entry: skip if already enrolled, else yt-dlp -x --audio-format mp3,
+# fingerprint with af_afingerprint, ingest the landmarks, delete the audio.
+# Playlists/channels are expanded automatically. Resumable, rate-limited,
+# with a per-run cap so it trickles.
+#
+# Env: FFMPEG (our build, for fingerprinting), AFP_DB, YTDLP (default yt-dlp),
+#      AFP_DELAY (sec between entries, default 2),
+#      AFP_MAXTRACKS (per-run cap, 0 = unlimited; default 0),
+#      AFP_KEEP (1 = keep MP3s; default 0 = delete).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+AFP_DB="${AFP_DB:-$HERE/afp_db}"
+YTDLP="${YTDLP:-$(command -v /usr/local/bin/yt-dlp yt-dlp 2>/dev/null | head -1)}"
+DELAY="${AFP_DELAY:-2}"
+MAXTRACKS="${AFP_MAXTRACKS:-0}"
+KEEP="${AFP_KEEP:-0}"
+
+[ $# -ge 2 ] || { echo "usage: $(basename "$0") <db> <url>..." >&2; exit 2; }
+DB="$1"; shift
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/afp_yt.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+sq() { printf "%s" "$1" | sed "s/'/''/g"; }
+enrolled() { local c; c="$(sqlite3 "$DB" "SELECT count(*) FROM tracks WHERE video_id='$(sq "$1")';" 2>/dev/null || echo 0)"; [ "${c:-0}" -gt 0 ]; }
+
+done_tracks=0
+for url in "$@"; do
+    echo "== source: $url ==" >&2
+    # enumerate entries (works for single videos and playlists/channels)
+    # id first (never contains spaces) then title; read splits id off the front
+    "$YTDLP" --flat-playlist --no-warnings --ignore-errors \
+        --print "%(id)s %(title)s" "$url" 2>/dev/null > "$tmp/entries.tsv" || true
+    n=$(wc -l < "$tmp/entries.tsv" | tr -d ' ')
+    echo "   $n entr(ies)" >&2
+    [ "$n" -gt 0 ] || { echo "   (nothing found)" >&2; continue; }
+
+    while read -r id title; do
+        [ -n "$id" ] || continue
+        [ "$MAXTRACKS" -ne 0 ] && [ "$done_tracks" -ge "$MAXTRACKS" ] && { echo "reached per-run cap ($MAXTRACKS)" >&2; exit 0; }
+
+        if enrolled "$id"; then echo "   skip (have): $title" >&2; continue; fi
+
+        sleep "$DELAY"
+        # -f bestaudio: never pull a video stream (fall back to best only if no
+        # audio-only format exists); -x extracts to mp3.
+        if ! "$YTDLP" -f "bestaudio/best" -x --audio-format mp3 --no-playlist --no-warnings -q \
+                -o "$tmp/$id.%(ext)s" "https://www.youtube.com/watch?v=$id" >/dev/null 2>&1; then
+            echo "   download fail: $title" >&2; continue
+        fi
+        mp3="$tmp/$id.mp3"; jl="$tmp/$id.jsonl"
+        [ -f "$mp3" ] || { echo "   no mp3 produced: $title" >&2; continue; }
+
+        if ! "$FFMPEG" -hide_banner -loglevel error -vn -i "$mp3" \
+                -af "afingerprint=filename=$jl" -f null /dev/null 2>/dev/null; then
+            echo "   fingerprint fail: $title" >&2; rm -f "$mp3" "$jl"; continue
+        fi
+        lc="$(wc -l < "$jl" | tr -d ' ')"
+        "$AFP_DB" ingest "$DB" "$jl" youtube "$id" "${title:-$id}" >/dev/null 2>&1
+        [ "$KEEP" = "1" ] || rm -f "$mp3"
+        rm -f "$jl"
+        done_tracks=$((done_tracks+1))
+        echo "   + $title  ($lc landmarks)" >&2
+    done < "$tmp/entries.tsv"
+done
+
+echo "enrolled $done_tracks new track(s) this run" >&2
+sqlite3 "$DB" "SELECT 'db now: '||count(*)||' tracks' FROM tracks;"

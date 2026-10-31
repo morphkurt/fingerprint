@@ -1,0 +1,194 @@
+# audio_fingerprint
+
+Shazam-style acoustic fingerprinting built as **native FFmpeg audio filters** plus small **SQLite** tools.
+
+Given a few seconds of audio it answers **"which recording is this, and where in it?"** — robustly, through lossy codecs, added noise, speech over the top (talk-over), and clips embedded inside longer video. A second matching path adds **tempo tolerance** (identifying a track that's been sped up / slowed down), and the whole thing scales from one song to hundreds of thousands with a compaction step.
+
+It identifies a *specific recording*, not a composition — a cover, a live take, or a re-recording is correctly reported as **not** a match (see [Limitations](#limitations)).
+
+---
+
+## How it works — the process
+
+The core is the classic **constellation / landmark-hashing** algorithm (Wang, 2003), implemented end to end. A query clip is turned into a sparse set of hashes; each hash is looked up in an inverted index; and the true match emerges as a **spike of time-aligned votes** rather than by sliding the clip around.
+
+### 1. Decode & normalize
+`af_afingerprint` constrains its input via FFmpeg format negotiation to **mono, `FLTP`, resampled to 11025 Hz** (the framework inserts the resampler automatically). 11 kHz keeps everything up to ~5 kHz — plenty for identification — while keeping data small.
+
+### 2. STFT
+A sliding Short-Time Fourier Transform using FFmpeg's own `av_tx` (`AV_TX_FLOAT_RDFT`):
+
+- window = **1024 samples**, Hann-windowed
+- hop = **512 samples** (50 % overlap) → **~21.5 frames/sec**, each frame ~46 ms
+
+Each frame yields a magnitude spectrum of 513 bins.
+
+### 3. Spectral peak picking (the "constellation")
+Within a 2-D time×frequency neighbourhood (±3 frames, ±8 bins) a bin is kept as a **peak** if it is a local maximum *and* exceeds the neighbourhood average by a factor (noise gate). The strongest `peaks` (default 12) per frame are retained. The result is a sparse set of robust points — spectral peaks survive compression, EQ, and noise because they're local maxima, not absolute levels.
+
+```
+freq
+ ^          · peak
+ |      ·        ·   ·        ·
+ |   ·      ·         ·    ·        ·
+ +----------------------------------------> time
+```
+
+### 4. Landmark hashing — `(f1, f2, dt)`
+Each **anchor** peak is paired with several **target** peaks just ahead of it (target zone: next ≤40 frames, |Δbin| ≤ 80, up to `fanout`=5 targets). Each pair is a **landmark**:
+
+```
+anchor (t1,f1) ───► target (t2,f2)        dt = t2 − t1  (frames)
+
+hash32 = (f1 & 0x3FF) << 22 | (f2 & 0x3FF) << 12 | (dt & 0xFFF)
+```
+
+Why pairs with `dt`? A single `(f1,f2)` pair is common and unspecific; adding the **time gap `dt`** makes each hash describe a *specific local shape* of the music — ~12× more distinct keys, so collisions (and false votes) plummet. `dt` is *relative* (position-independent), so the same hash occurs wherever that peak-pair appears; the *absolute* position is stored separately.
+
+The filter emits one JSONL object per landmark:
+```json
+{"t":2.04,"frame":44,"hash":457687043,"f1":109,"f2":124,"dt":3}
+```
+
+### 5. Storage
+`afp_db` ingests the JSONL into SQLite:
+
+```sql
+tracks(id INTEGER PRIMARY KEY, video_id TEXT UNIQUE, title TEXT, source TEXT)
+fingerprints(hash INTEGER, track_id INTEGER, offset INTEGER)   -- offset = anchor frame
+CREATE INDEX idx_fp_hash ON fingerprints(hash)
+```
+
+`tracks` is the dimension table (one row/song, keyed by `video_id` for dedup); `fingerprints` holds one row per landmark referencing the compact integer `track_id`. The hash is the *shape*; `offset` is the *where* (× hop/rate → seconds).
+
+### 6. Matching by offset voting
+This is the key idea — **no sliding, no cross-correlation**. For every query landmark:
+
+1. look up its `hash` in `idx_fp_hash` → every `(track_id, offset_db)` sharing it,
+2. vote for `delta = offset_db − offset_query`.
+
+For the true recording, many landmarks **agree on one `delta`** (they're a fixed distance apart in time) → a tall spike. Wrong tracks scatter their deltas. The tallest `(track, delta)` bin is the identification; `delta × hop/rate` is where in the reference the clip starts. All candidate offsets are scored *at once* by the histogram — that's what turns matching into a hash lookup instead of an O(N·M) sweep.
+
+```
+match (same recording):  deltas = [861,861,861,861,861]  → spike  → WIN
+noise (wrong track):     deltas = [12,940,377,5,1123]     → flat   → ignored
+```
+
+### 7. Confidence
+A result is only reported when the top bin clears an **absolute vote floor** (`AFP_MINVOTES`, default 20) **and** beats the runner-up track by a **2× margin**. Otherwise it prints `no confident match`. This cleanly rejects noise / unknown / different-recording queries that would otherwise surface a meaningless "best" guess.
+
+### 8. Tempo-robust matching
+Exact hashing is tempo-blind: a stretch changes every `dt` → different hash → miss. The fix uses a **posting-list** layout keyed on just `(f1,f2)` with `dt` stored *in* each posting:
+
+```
+key = (f1<<10 | f2)  →  [ (track_id, dt, offset), ... ]
+```
+
+`afp_pl tmatch` then scans a grid of tempo factors `r`; for each it keeps postings where `dt_db ≈ r·dt_q`, rescales the query offset by `r`, and votes. The ratio `r = dt_db/dt_q` **is** the tempo. Result: votes stay high and roughly flat across ±10 % tempo (where exact hashing collapses ~50×), and the detected tempo is reported.
+
+The posting-list layout is also the **read-optimized serving form** — it drops the separate hash index (storing each key once with co-located postings), making it ~2.7× smaller and ~8× faster to query. It's built as a periodic **compaction** of the row table (the row table stays the append-friendly ingest store — an LSM-style split, since posting lists are expensive to append to).
+
+---
+
+## Components
+
+| File | What |
+|------|------|
+| `af_afingerprint.c` | in-tree FFmpeg filter: audio → landmark-hash JSONL (the fingerprinter) |
+| `af_achroma.c` | in-tree FFmpeg filter: audio → 12-bin chromagram JSONL (experimental composition/cover features) |
+| `afp_db.c` | SQLite ingest + offset-voting lookup with the confidence gate |
+| `afp_pl.c` | posting-list index builder + lookup + `tmatch` (tempo-robust) |
+| `chroma_match.c` | experimental cover/version matcher over chromagrams |
+| `afp_add` `afp_yt` `afp_zophar` `afp_trickle` | enrollers (local file / YouTube / zophar.net / khinsider); all dedup on `video_id`, delete audio after fingerprinting |
+| `afp_query` | identify an audio file → track + offset |
+| `afp_listen` | identify live from the microphone (early-stops at high confidence) |
+| `afp_mixtest` | robustness harness: embed a known track in a host video ± noise and verify detection |
+
+The two `.c` filters are **pure FFmpeg** (no DB dependency); the SQLite layer is a separate consumer, so the filters stay upstream-able.
+
+---
+
+## Build
+
+### The filters (into an FFmpeg checkout)
+```sh
+cp af_afingerprint.c af_achroma.c  $FFMPEG/libavfilter/
+# register in libavfilter/Makefile:
+#   OBJS-$(CONFIG_AFINGERPRINT_FILTER) += af_afingerprint.o
+#   OBJS-$(CONFIG_ACHROMA_FILTER)      += af_achroma.o
+# and add to libavfilter/allfilters.c:
+#   extern const FFFilter ff_af_afingerprint;
+#   extern const FFFilter ff_af_achroma;
+cd $FFMPEG && ./configure && make -j
+```
+API note: `FFFilter`/`.p.name`, `FILTER_QUERY_FUNC2`, `ff_set_common_*2` are current FFmpeg master (libavutil 60 / FFmpeg 8.x).
+
+### The tools
+```sh
+make            # afp_db, chroma_match, afp_pl  (needs libsqlite3-dev)
+```
+
+---
+
+## Usage
+
+```sh
+# fingerprint to JSONL
+ffmpeg -i song.flac -af afingerprint=filename=out.jsonl -f null /dev/null
+#   options: size, overlap, rate, peaks, fanout
+
+# enroll
+./afp_add  music.db song.webm "Artist - Title"
+./afp_yt   music.db "https://youtube.com/watch?v=..."          # or a playlist URL
+
+# identify a file (→ track + exact offset)
+./afp_query music.db clip.wav              # whole file
+./afp_query music.db clip.wav 45 15        # 15s from t=45
+
+# identify from the mic (external source; built-in mic AEC cancels self-play)
+./afp_listen music.db 25
+
+# tempo-robust: build the posting index, then match
+./afp_pl build  music.db music_pl.db
+./afp_pl tmatch music_pl.db query.jsonl 0.0464     # reports track + detected tempo
+```
+
+---
+
+## Scaling
+
+Measured at ~34 bytes/landmark, ~87 k landmarks/track (dense default settings):
+
+| catalog | row DB | posting-list | clip-query latency (row engine) |
+|---------|--------|--------------|---------------------------------|
+| ~1,200 tracks | ~3.4 GB | ~1.2 GB | ~0.7 s (grows ~linearly) |
+| 100,000 tracks | ~300 GB | ~110 GB | needs the levers below |
+
+At large scale the bottleneck is **lookup fan-out**, not storage. The levers (in order): query short clips not whole files; **posting-list** serving form; **aggregate votes in SQL** instead of userspace; **prune pathologically common hashes**; shard. Fingerprints can also be made far sparser (lower `peaks`/`fanout`) for ~5–8× less storage at some robustness cost — which is how production systems keep fingerprints at ~1–5 % of audio size.
+
+---
+
+## Robustness (measured)
+
+| Condition | Result |
+|-----------|--------|
+| exact clip | ✅ exact track + frame-accurate offset |
+| + white noise | ✅ unaffected until clipping-loud, then degrades gracefully |
+| music under speech (talk-over) | ✅ matched down to ~1/12 the speech level, offset still exact |
+| embedded in a longer video | ✅ found at its exact offset via vote concentration |
+| mic capture | ✅ with an external source (built-in mic echo-cancellation suppresses self-play) |
+| tempo ±10 % | ✅ via `tmatch` (flat votes + detected tempo); ❌ on exact-hash path |
+| cover / live / different master | ❌ **by design** — different recording ⇒ no match |
+
+---
+
+## Limitations
+
+- **Same-recording only.** The hashes are recording-specific by design (they maximize discrimination). A cover, live version, remaster, or trailer edit of the same song shares only noise-level hashes and correctly does **not** match. "Sounds-alike"/composition matching needs a different feature family (melodic/harmonic or learned embeddings over the *audio*), which these hashes deliberately discard.
+- **Tempo** support covers *pitch-preserving* time-stretch. A raw speed change shifts pitch too (moving `f1,f2`), which needs frequency rescaling on top.
+
+---
+
+## Credits
+
+Algorithm after A. Wang, *"An Industrial-Strength Audio Search Algorithm"* (2003). FFT via FFmpeg `av_tx`; storage/indexing in SQLite.
