@@ -53,30 +53,59 @@ PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
 <script>
 const out=document.getElementById('out'), drop=document.getElementById('drop'),
       file=document.getElementById('file'), mic=document.getElementById('mic');
+const CLIP_SEC=25;
 function show(h){out.innerHTML=h}
-async function match(blob){
+
+// Decode a file in the browser and return just the first CLIP_SEC seconds as a
+// small mono 16-bit WAV. Keeps the upload tiny regardless of source size/format.
+async function fileToClip(f){
+  const ac=new (window.AudioContext||window.webkitAudioContext)();
+  const audio=await ac.decodeAudioData(await f.arrayBuffer());
+  const sr=audio.sampleRate, n=Math.min(audio.length,Math.floor(CLIP_SEC*sr)), ch=audio.numberOfChannels;
+  const mono=new Float32Array(n);
+  for(let c=0;c<ch;c++){const d=audio.getChannelData(c);for(let i=0;i<n;i++)mono[i]+=d[i]/ch;}
+  ac.close();
+  return encodeWav(mono,sr);
+}
+function encodeWav(s,sr){
+  const b=new ArrayBuffer(44+s.length*2),v=new DataView(b);
+  const w=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i))};
+  w(0,'RIFF');v.setUint32(4,36+s.length*2,true);w(8,'WAVE');w(12,'fmt ');
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+  w(36,'data');v.setUint32(40,s.length*2,true);
+  let o=44;for(let i=0;i<s.length;i++){let x=Math.max(-1,Math.min(1,s[i]));v.setInt16(o,x<0?x*0x8000:x*0x7fff,true);o+=2;}
+  return new Blob([b],{type:'audio/wav'});
+}
+function render(j){
+  if(j.error) return show('<span class=err>error: '+j.error+'</span>');
+  if(j.match) show('<div class=title>'+j.title+'</div><div class=meta>'+
+      j.votes+' votes · at '+j.offset.toFixed(1)+'s in the track</div>');
+  else show('<span class=none>no confident match</span>'+
+      (j.raw?'<div class=meta>'+j.raw+'</div>':''));
+}
+async function post(blob){
   show('<span class=spin>identifying…</span>');
-  try{
-    const r=await fetch('/match',{method:'POST',body:blob});
-    const j=await r.json();
-    if(j.error) return show('<span class=err>error: '+j.error+'</span>');
-    if(j.match) show('<div class=title>'+j.title+'</div><div class=meta>'+
-        j.votes+' votes · at '+j.offset.toFixed(1)+'s in the track</div>');
-    else show('<span class=none>no confident match</span>'+
-        (j.raw?'<div class=meta>'+j.raw+'</div>':''));
-  }catch(e){show('<span class=err>'+e+'</span>')}
+  try{const r=await fetch('/match',{method:'POST',body:blob});render(await r.json());}
+  catch(e){show('<span class=err>'+e+'</span>')}
+}
+async function matchFile(f){
+  show('<span class=spin>decoding clip…</span>');
+  let blob;
+  try{blob=await fileToClip(f);}catch(e){blob=f;}   // fallback: raw file if decode fails
+  await post(blob);
 }
 drop.onclick=()=>file.click();
-file.onchange=e=>{if(e.target.files[0])match(e.target.files[0])};
+file.onchange=e=>{if(e.target.files[0])matchFile(e.target.files[0])};
 ['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('hot')}));
 ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('hot')}));
-drop.addEventListener('drop',e=>{if(e.dataTransfer.files[0])match(e.dataTransfer.files[0])});
+drop.addEventListener('drop',e=>{if(e.dataTransfer.files[0])matchFile(e.dataTransfer.files[0])});
 mic.onclick=async()=>{
   try{
     const stream=await navigator.mediaDevices.getUserMedia({audio:true});
     const rec=new MediaRecorder(stream), chunks=[];
     rec.ondataavailable=e=>chunks.push(e.data);
-    rec.onstop=()=>{match(new Blob(chunks));stream.getTracks().forEach(t=>t.stop());
+    rec.onstop=()=>{post(new Blob(chunks));stream.getTracks().forEach(t=>t.stop());
                     mic.textContent='🎤 Listen (8s)';mic.classList.remove('rec')};
     rec.start();mic.textContent='● recording…';mic.classList.add('rec');
     setTimeout(()=>rec.stop(),8000);
