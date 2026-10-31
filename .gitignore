@@ -26,3 +26,8 @@ chroma/
 *.log
 *.o
 .DS_Store
+
+# webmatch runtime (generated on the server)
+webmatch/cert.pem
+webmatch/key.pem
+webmatch/*.log
