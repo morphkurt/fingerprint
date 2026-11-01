@@ -31,3 +31,7 @@ chroma/
 webmatch/cert.pem
 webmatch/key.pem
 webmatch/*.log
+
+# python bytecode
+__pycache__/
+*.pyc
