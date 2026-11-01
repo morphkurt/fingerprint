@@ -123,9 +123,22 @@ async function matchFile(f){
 mic.onclick=async()=>{
   try{
     const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    // beat-reactive visual: scale the circle to live bass energy
+    const ac=new (window.AudioContext||window.webkitAudioContext)();
+    const an=ac.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55;
+    ac.createMediaStreamSource(stream).connect(an);
+    const freq=new Uint8Array(an.frequencyBinCount); let raf;
+    (function viz(){
+      an.getByteFrequencyData(freq);
+      let e=0; for(let i=0;i<14;i++) e+=freq[i]; e=e/(14*255);        // 0..1 bass
+      mic.style.transform='scale('+(1+e*0.55).toFixed(3)+')';
+      mic.style.background='rgba(255,255,255,'+(0.16+e*0.32).toFixed(3)+')';
+      raf=requestAnimationFrame(viz);
+    })();
+    const stopViz=()=>{cancelAnimationFrame(raf);ac.close().catch(()=>{});mic.style.transform='';mic.style.background='';};
     const rec=new MediaRecorder(stream),chunks=[];
     rec.ondataavailable=e=>chunks.push(e.data);
-    rec.onstop=()=>{identify(new Blob(chunks));stream.getTracks().forEach(t=>t.stop());
+    rec.onstop=()=>{stopViz();identify(new Blob(chunks));stream.getTracks().forEach(t=>t.stop());
       tw.classList.remove('rec');tap.textContent='Tap to identify';};
     rec.start();tw.classList.add('rec');tap.textContent='Listening…';
     setTimeout(()=>rec.stop(),8000);
