@@ -73,7 +73,7 @@ PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
 const $=id=>document.getElementById(id);
 const out=$('out'),tw=$('tw'),mic=$('mic'),file=$('file'),mixfile=$('mixfile'),
       wasmck=$('wasmck'),wlabel=$('wlabel'),tap=$('tap');
-let Mod=null;
+let afp=null;   // the pure-JS fingerprint() once /afp_core.js loads
 function show(h){out.innerHTML=h}
 function fmt(t){return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')}
 function render(j){
@@ -102,27 +102,19 @@ async function toMono(blob,secs){
   if(secs){const cap=Math.min(pcm.length,secs*11025); if(cap<pcm.length) pcm=pcm.subarray(0,cap);}
   return pcm;
 }
-// in-browser fingerprint (WASM) → hash JSONL
-async function fingerprint(blob){
-  const pcm=await toMono(blob,25);
-  const pin=Mod._malloc(pcm.length*4); Mod.HEAPF32.set(pcm,pin>>2);
-  const mo=pcm.length*2, pout=Mod._malloc(mo*4);
-  const k=Mod._afp_fingerprint(pin,pcm.length,pout,mo);
-  const u=Mod.HEAPU32, base=pout>>2; let j='';
-  for(let i=0;i<k;i++) j+='{"frame":'+u[base+2*i+1]+',"hash":'+u[base+2*i]+'}\n';
-  Mod._free(pin); Mod._free(pout); return j;
-}
+// in-browser fingerprint (pure JS) → hash JSONL
+async function fpBlob(blob){ return afp(await toMono(blob,25)); }
 async function post(url,body){show('<span class=spin>identifying…</span>');
   try{const r=await fetch(url,{method:'POST',body});render(await r.json());}
   catch(e){show('<div class="card err">'+e+'</div>')}}
 // identify any blob: WASM path (hashes only) if enabled, else upload audio
 async function identify(blob){
-  if(Mod&&wasmck.checked){show('<span class=spin>fingerprinting in browser…</span>');
-    try{return post('/matchfp',await fingerprint(blob));}catch(e){return show('<div class="card err">'+e+'</div>');}}
+  if(afp&&wasmck.checked){show('<span class=spin>fingerprinting in browser…</span>');
+    try{return post('/matchfp',await fpBlob(blob));}catch(e){return show('<div class="card err">'+e+'</div>');}}
   return post('/match',blob);
 }
 async function matchFile(f){
-  if(Mod&&wasmck.checked) return identify(f);
+  if(afp&&wasmck.checked) return identify(f);
   show('<span class=spin>decoding clip…</span>');
   let blob; try{blob=encodeWav(await toMono(f,25),11025);}catch(e){blob=f;}
   return post('/match',blob);
@@ -169,10 +161,10 @@ mixfile.onchange=async e=>{
     if(!count)sm.textContent='no songs identified';
   }catch(err){sm.textContent='error: '+err}
 };
-// load in-browser fingerprint WASM if present
-(async()=>{try{const m=await import('/afp_core.js');Mod=await m.default();
-  wasmck.disabled=false;wlabel.style.opacity=.85;wlabel.title='in-browser fingerprinting ready';
-  }catch(e){wlabel.title='compile wasm/afp_core.c (emcc) to enable';}})();
+// load the pure-JS fingerprint module → enable private (on-device) mode by default
+(async()=>{try{const m=await import('/afp_core.js');afp=m.fingerprint;
+  wasmck.disabled=false;wasmck.checked=true;wlabel.style.opacity=.85;wlabel.title='on-device fingerprinting ready';
+  }catch(e){wlabel.title='fingerprint module failed to load';}})();
 </script></body></html>"""
 
 class H(http.server.BaseHTTPRequestHandler):
