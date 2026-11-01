@@ -71,7 +71,7 @@ class H(http.server.BaseHTTPRequestHandler):
     # ---- API ----
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path not in ("/match", "/scan", "/matchfp"):
+        if path not in ("/match", "/scan", "/matchfp", "/scanfp"):
             return self._send(404, "{}")
         n = int(self.headers.get("Content-Length", 0))
         if not n or n > 300_000_000:
@@ -90,6 +90,27 @@ class H(http.server.BaseHTTPRequestHandler):
                 try: os.unlink(jl2.name)
                 except OSError: pass
             return self._send(200, json.dumps(_parse_match(out)))
+
+        if path == "/scanfp":                   # whole-mix hashes → streaming tracklist, no audio/ffmpeg
+            jl2 = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
+            jl2.write(data); jl2.close()
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            win = re.search(r"window=(\d+)", qs); stp = re.search(r"step=(\d+)", qs)
+            cmd = ["python3", "-u", SCAN, DB, jl2.name, "--stream",
+                   "--window", win.group(1) if win else "10",
+                   "--step",   stp.group(1) if stp else "5"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self._cors(); self.end_headers()
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+            try:
+                for line in proc.stdout:
+                    self.wfile.write(line.encode()); self.wfile.flush()
+            finally:
+                proc.wait()
+                try: os.unlink(jl2.name)
+                except OSError: pass
+            return
 
         src = tempfile.NamedTemporaryFile(suffix=".bin", delete=False); src.write(data); src.close()
         jl = src.name + ".jsonl"

@@ -152,12 +152,20 @@ document.addEventListener('drop',e=>{e.preventDefault();document.body.classList.
 $('scanbtn').onclick=()=>mixfile.click();
 mixfile.onchange=async e=>{
   const f=e.target.files[0]; if(!f) return;
-  show('<span class=spin>decoding mix…</span>');
-  let blob; try{blob=encodeWav(await toMono(f),11025);}catch(err){return show('<div class="card err">'+err+'</div>')}
+  let url, body;
+  if(afp){                                   // fingerprint the whole mix on-device → send hashes only
+    show('<span class=spin>fingerprinting mix in browser…</span>');
+    try{ body=afp(await toMono(f)); }catch(err){return show('<div class="card err">'+err+'</div>')}
+    url='/scanfp';
+  }else{                                      // fallback: upload decoded audio
+    show('<span class=spin>decoding mix…</span>');
+    try{ body=encodeWav(await toMono(f),11025); }catch(err){return show('<div class="card err">'+err+'</div>')}
+    url='/scan';
+  }
   out.innerHTML='<div class=card><div class=meta id=sm>scanning…</div><div id=tl style="margin-top:8px"></div></div>';
   const tl=$('tl'),sm=$('sm'); let count=0,dur=0;
   try{
-    const r=await fetch('/scan',{method:'POST',body:blob});
+    const r=await fetch(url,{method:'POST',body});
     const rd=r.body.getReader(),dec=new TextDecoder(); let b='';
     for(;;){const {value,done}=await rd.read(); if(done)break;
       b+=dec.decode(value,{stream:true}); let nl;
