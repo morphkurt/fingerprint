@@ -129,24 +129,34 @@ async function fileToMonoWav(f,sr){
   return encodeWav(r.getChannelData(0),sr);
 }
 function fmt(t){return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')}
-function renderTracklist(j){
-  if(!j.tracks||!j.tracks.length) return show('<span class=none>no songs identified</span>');
-  let h='<div class=meta>'+j.tracks.length+' songs in '+fmt(j.duration)+'</div><div style="text-align:left;margin-top:10px">';
-  for(const s of j.tracks){
-    const tempo=(s.tempo!=null&&s.tempo!==0)?' <span class=meta>[tempo '+(s.tempo>0?'+':'')+s.tempo+'%]</span>':'';
-    h+='<div style="padding:4px 0;border-bottom:1px solid #21262d">'+
-       '<span class=meta>'+fmt(s.start)+'</span> &nbsp; '+s.title+tempo+'</div>';
-  }
-  show(h+'</div>');
-}
 scan.onclick=()=>mixfile.click();
 mixfile.onchange=async e=>{
   const f=e.target.files[0]; if(!f) return;
   show('<span class=spin>decoding mix…</span>');
   let blob; try{blob=await fileToMonoWav(f,11025);}catch(err){return show('<span class=err>decode failed: '+err+'</span>')}
-  show('<span class=spin>scanning for songs… (a couple of minutes on a large library)</span>');
-  try{const r=await fetch('/scan',{method:'POST',body:blob});renderTracklist(await r.json());}
-  catch(err){show('<span class=err>'+err+'</span>')}
+  out.innerHTML='<div class=meta id=sm>scanning…</div><div id=tl style="text-align:left;margin-top:10px"></div>';
+  const tl=document.getElementById('tl'), sm=document.getElementById('sm');
+  let count=0,dur=0;
+  try{
+    const r=await fetch('/scan',{method:'POST',body:blob});
+    const rd=r.body.getReader(), dec=new TextDecoder(); let buf='';
+    for(;;){
+      const {value,done}=await rd.read(); if(done) break;
+      buf+=dec.decode(value,{stream:true}); let nl;
+      while((nl=buf.indexOf('\n'))>=0){
+        const line=buf.slice(0,nl).trim(); buf=buf.slice(nl+1);
+        if(!line) continue; let j; try{j=JSON.parse(line)}catch(_){continue}
+        if(j.duration!=null){dur=j.duration; sm.textContent='scanning '+fmt(dur)+' mix… (songs appear live)';}
+        else if(j.done){sm.textContent=count+' song'+(count==1?'':'s')+' in '+fmt(dur);}
+        else if(j.title){count++;
+          const tp=(j.tempo!=null&&j.tempo!==0)?' <span class=meta>[tempo '+(j.tempo>0?'+':'')+j.tempo+'%]</span>':'';
+          tl.insertAdjacentHTML('beforeend','<div style="padding:5px 0;border-bottom:1px solid #21262d">'+
+            '<span class=meta>'+fmt(j.start)+'</span> &nbsp; '+j.title+tp+'</div>');
+        }
+      }
+    }
+    if(!count) sm.textContent='no songs identified';
+  }catch(err){sm.textContent='error: '+err}
 };
 </script></body></html>"""
 
@@ -168,12 +178,31 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path not in ("/match", "/scan"):
+        if path not in ("/match", "/scan", "/matchfp"):
             return self._send(404, "{}")
         n = int(self.headers.get("Content-Length", 0))
         if not n or n > 300_000_000:
             return self._send(400, json.dumps({"error": "bad size"}))
         data = self.rfile.read(n)
+
+        # /matchfp: body is already fingerprint JSONL (hashes from the browser
+        # WASM core) — no audio, no ffmpeg, just the index lookup.
+        if path == "/matchfp":
+            jl2 = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
+            jl2.write(data); jl2.close()
+            try:
+                out = subprocess.run([AFP_DB, "lookup", DB, jl2.name, str(HOP)],
+                                     capture_output=True, text=True, timeout=120).stdout.strip()
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}))
+            finally:
+                try: os.unlink(jl2.name)
+                except OSError: pass
+            m = re.search(r'track #\d+ "(.*?)"\s+votes=(\d+).*?offset=([\d.]+)s', out)
+            if m and "no confident" not in out:
+                return self._send(200, json.dumps({"match": True, "title": m.group(1),
+                                                   "votes": int(m.group(2)), "offset": float(m.group(3))}))
+            return self._send(200, json.dumps({"match": False, "raw": out}))
         src = tempfile.NamedTemporaryFile(suffix=".bin", delete=False); src.write(data); src.close()
         jl = src.name + ".jsonl"
         try:
@@ -181,12 +210,20 @@ class H(http.server.BaseHTTPRequestHandler):
                             "-af", f"afingerprint=filename={jl}", "-f", "null", "/dev/null"],
                            check=True, timeout=300)
             if path == "/scan":
-                cmd = ["python3", SCAN, DB, jl, "--json", "--window", "20", "--step", "10"]
+                cmd = ["python3", "-u", SCAN, DB, jl, "--stream", "--window", "20", "--step", "10"]
                 # tempo fallback is slow (per-window tmatch) — opt in via /scan?tempo=1
                 if "tempo=1" in self.path and os.path.exists(PL_DB):
                     cmd += ["--tempo", PL_DB]
-                out = subprocess.run(cmd, capture_output=True, text=True, timeout=1800).stdout.strip()
-                return self._send(200, out or json.dumps({"duration": 0, "tracks": []}))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+                try:
+                    for line in proc.stdout:        # relay each song the moment it's found
+                        self.wfile.write(line.encode()); self.wfile.flush()
+                finally:
+                    proc.wait()
+                return
             out = subprocess.run([AFP_DB, "lookup", DB, jl, str(HOP)],
                                  capture_output=True, text=True, timeout=120).stdout.strip()
         except Exception as e:

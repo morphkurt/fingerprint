@@ -40,17 +40,19 @@ def lookup_tempo(pdb, sub):
         return {"title": m.group(1), "votes": int(m.group(2)), "delta": None, "tempo": int(m.group(3))}
     return None
 
-def scan(db, jl, W=20.0, S=10.0, tempo_db=None):
+def scan_iter(db, jl, W=20.0, S=10.0, tempo_db=None):
+    """Yield ('meta', duration) first, then ('seg', segment) as each song's
+    segment closes (streaming), then ('done', None)."""
     rows = []
     with open(jl) as f:
         for ln in f:
             m = re.search(r'"frame":(\d+)', ln)
             if m: rows.append((int(m.group(1)), ln))
     rows.sort()
-    if not rows: return [], 0.0
-    dur = rows[-1][0] * HOP
+    dur = rows[-1][0] * HOP if rows else 0.0
+    yield ("meta", dur)
 
-    wins = []
+    cur = None
     t = 0.0
     while t < dur:
         f0, f1 = int(t / HOP), int((t + W) / HOP)
@@ -60,18 +62,23 @@ def scan(db, jl, W=20.0, S=10.0, tempo_db=None):
             r = lookup_exact(db, sub)
             if not r and tempo_db:
                 r = lookup_tempo(tempo_db, sub)
-        wins.append((t, r))
-        t += S
-
-    segs = []
-    for (t, r) in wins:
-        if r and segs and segs[-1]["title"] == r["title"] and (
-           r["delta"] is None or segs[-1]["delta"] is None or abs(r["delta"] - segs[-1]["delta"]) <= 3):
-            segs[-1]["end"] = t + W
-            segs[-1]["votes"] = max(segs[-1]["votes"], r["votes"])
-            if r["tempo"] is not None: segs[-1]["tempo"] = r["tempo"]
+        if r and cur and cur["title"] == r["title"] and (
+           r["delta"] is None or cur["delta"] is None or abs(r["delta"] - cur["delta"]) <= 3):
+            cur["end"] = t + W
+            cur["votes"] = max(cur["votes"], r["votes"])
+            if r["tempo"] is not None: cur["tempo"] = r["tempo"]
         elif r:
-            segs.append({"start": t, "end": t + W, **r})
+            if cur: yield ("seg", cur)
+            cur = {"start": t, "end": t + W, **r}
+        t += S
+    if cur: yield ("seg", cur)
+    yield ("done", None)
+
+def scan(db, jl, W=20.0, S=10.0, tempo_db=None):
+    segs, dur = [], 0.0
+    for kind, v in scan_iter(db, jl, W, S, tempo_db):
+        if kind == "meta": dur = v
+        elif kind == "seg": segs.append(v)
     return segs, dur
 
 def mmss(s): return f"{int(s//60)}:{int(s%60):02d}"
@@ -83,11 +90,20 @@ if __name__ == "__main__":
     ap.add_argument("--step", type=float, default=10.0)
     ap.add_argument("--tempo", default=None, help="posting-list db for tempo fallback")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--stream", action="store_true", help="emit NDJSON per song as found")
     a = ap.parse_args()
-    segs, dur = scan(a.db, a.jsonl, a.window, a.step, a.tempo)
-    if a.json:
+
+    if a.stream:
+        # one NDJSON object per line, flushed immediately — for live UIs
+        for kind, v in scan_iter(a.db, a.jsonl, a.window, a.step, a.tempo):
+            if kind == "meta":   print(json.dumps({"duration": v}), flush=True)
+            elif kind == "seg":  print(json.dumps(v), flush=True)
+            elif kind == "done": print(json.dumps({"done": True}), flush=True)
+    elif a.json:
+        segs, dur = scan(a.db, a.jsonl, a.window, a.step, a.tempo)
         print(json.dumps({"duration": dur, "tracks": segs}))
     else:
+        segs, dur = scan(a.db, a.jsonl, a.window, a.step, a.tempo)
         print(f"# mix {mmss(dur)} — {len(segs)} song(s)\n")
         for s in segs:
             tt = f"  [tempo {s['tempo']:+d}%]" if s.get("tempo") is not None else ""
