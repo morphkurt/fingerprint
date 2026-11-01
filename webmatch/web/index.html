@@ -97,54 +97,47 @@ async function matchFile(f){
   let blob; try{blob=encodeWav(await toMono(f,25),11025);}catch(e){blob=f;}
   return post('/match',blob);
 }
-// mic — listen continuously; fingerprint audio-so-far on-device every ~1.2s
-// and lock on the instant it's confident (progressive, early-stop).
+// mic — listen continuously; every ~1.3s identify the audio-so-far and lock on
+// the instant it's confident (progressive, early-stop). Capture via MediaRecorder.
 mic.onclick=async()=>{
   let stream;
   try{ stream=await navigator.mediaDevices.getUserMedia({audio:true}); }
   catch(e){ return show('<div class="card err">mic blocked: '+e+'</div>'); }
-  const ac=new (window.AudioContext||window.webkitAudioContext)();
-  const sr=ac.sampleRate, src=ac.createMediaStreamSource(stream);
   // beat-reactive visual
-  const an=ac.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55; src.connect(an);
+  const ac=new (window.AudioContext||window.webkitAudioContext)();
+  try{await ac.resume();}catch(_){}
+  const an=ac.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55;
+  ac.createMediaStreamSource(stream).connect(an);
   const freq=new Uint8Array(an.frequencyBinCount); let raf;
   (function viz(){ an.getByteFrequencyData(freq); let e=0;for(let i=0;i<14;i++)e+=freq[i]; e/=14*255;
     mic.style.transform='scale('+(1+e*0.55).toFixed(3)+')';
     mic.style.background='rgba(255,255,255,'+(0.16+e*0.32).toFixed(3)+')'; raf=requestAnimationFrame(viz); })();
   tw.classList.add('rec'); tap.textContent='Listening…';
+
+  const rec=new MediaRecorder(stream), chunks=[];
+  rec.ondataavailable=e=>{ if(e.data&&e.data.size) chunks.push(e.data); };
   let fin=false, poll=0, hard=0;
   const cleanup=()=>{ fin=true; cancelAnimationFrame(raf); clearInterval(poll); clearTimeout(hard);
-    try{src.disconnect();}catch(_){} ac.close().catch(()=>{}); stream.getTracks().forEach(t=>t.stop());
+    try{rec.state!=='inactive'&&rec.stop();}catch(_){} ac.close().catch(()=>{});
+    stream.getTracks().forEach(t=>t.stop());
     mic.style.transform=''; mic.style.background=''; tw.classList.remove('rec'); tap.textContent='Tap to identify'; };
-
-  // no on-device fingerprinter → fall back to one-shot 8s audio upload
-  if(!(afp&&wasmck.checked)){
-    const rec=new MediaRecorder(stream),ch=[]; rec.ondataavailable=e=>ch.push(e.data);
-    rec.onstop=()=>{cleanup();post('/match',new Blob(ch));};
-    rec.start(); hard=setTimeout(()=>rec.stop(),8000); return;
-  }
-
-  // capture PCM into parts[] (silent sink so no feedback)
-  const parts=[], spx=ac.createScriptProcessor(4096,1,1), zero=ac.createGain(); zero.gain.value=0;
-  spx.onaudioprocess=ev=>parts.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-  src.connect(spx); spx.connect(zero); zero.connect(ac.destination);
 
   let busy=false;
   async function attempt(final){
-    if(busy||fin) return; busy=true;
+    if(busy||fin||chunks.length<3) { if(final&&!fin){cleanup();show('<div class="card none">no confident match</div>');} return; }
+    busy=true;
     try{
-      const n=parts.reduce((a,c)=>a+c.length,0);
-      if(n/sr>=3){
-        const all=new Float32Array(n); let o=0; for(const c of parts){all.set(c,o);o+=c.length;}
-        const pcm=await resample(all,sr);
-        const r=await fetch('/matchfp',{method:'POST',body:afp(pcm)});
-        const j=await r.json();
-        if(!fin&&(j.match||final)){ cleanup(); render(j); return; }
-      } else if(final){ cleanup(); show('<div class="card none">too short</div>'); return; }
+      const blob=new Blob(chunks,{type:rec.mimeType||'audio/webm'});
+      let j;
+      if(afp&&wasmck.checked){ const pcm=await toMono(blob,25);           // on-device → hashes
+        j=await (await fetch('/matchfp',{method:'POST',body:afp(pcm)})).json(); }
+      else { j=await (await fetch('/match',{method:'POST',body:blob})).json(); }  // upload audio
+      if(!fin&&(j.match||final)){ cleanup(); render(j); return; }
     }catch(_){}
     busy=false;
   }
-  poll=setInterval(()=>attempt(false),1200);
+  rec.start(1000);                 // emit a ~1s chunk each second
+  poll=setInterval(()=>attempt(false),1300);
   hard=setTimeout(()=>attempt(true),12000);
 };
 // file pick + drag/drop
