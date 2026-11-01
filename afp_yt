@@ -50,9 +50,12 @@ for url in "$@"; do
         sleep "$DELAY"
         # -f bestaudio: never pull a video stream (fall back to best only if no
         # audio-only format exists); -x extracts to mp3.
-        if ! "$YTDLP" -f "bestaudio/best" -x --audio-format mp3 --no-playlist --no-warnings -q \
+        # hard 3-min cap + skip livestreams / >40-min items so one bad entry
+        # can never hang the queue; prefer audio-only
+        if ! timeout 180 "$YTDLP" -f "bestaudio/best" -x --audio-format mp3 --no-playlist --no-warnings -q \
+                --match-filter "!is_live & duration<2400" --socket-timeout 30 --retries 2 \
                 -o "$tmp/$id.%(ext)s" "https://www.youtube.com/watch?v=$id" >/dev/null 2>&1; then
-            echo "   download fail: $title" >&2; continue
+            echo "   skip (live/long/fail): $title" >&2; continue
         fi
         mp3="$tmp/$id.mp3"; jl="$tmp/$id.jsonl"
         [ -f "$mp3" ] || { echo "   no mp3 produced: $title" >&2; continue; }
