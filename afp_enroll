@@ -1,0 +1,38 @@
+#!/bin/bash
+# afp_enroll - enroll YouTube playlists/videos into the DB, resumable, and
+# auto-queued: a file lock serializes writers, so you can launch several at
+# once (or while one is running) and they run one after another, no clashes.
+#
+#   ./afp_enroll <db> <url> [url ...]
+#
+# Foreground (watch it):   ./afp_enroll music.db "<playlist-url>"
+# Background (detach):      nohup setsid ./afp_enroll music.db "<url>" >/dev/null 2>&1 &
+#
+# Env: YTDLP (default /usr/local/bin/yt-dlp), AFP_DELAY (default 2).
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$HERE"
+YTDLP="${YTDLP:-/usr/local/bin/yt-dlp}"
+DELAY="${AFP_DELAY:-2}"
+LOG="$HERE/enroll.log"
+
+[ $# -ge 2 ] || { echo "usage: $(basename "$0") <db> <url>..." >&2; exit 2; }
+DB="$1"; shift
+
+# serialize: wait here if another afp_enroll is already enrolling
+exec 9>"$HERE/.enroll.lock"
+echo "[$(date '+%F %T')] waiting for enroll lock…" >> "$LOG"
+flock 9
+echo "[$(date '+%F %T')] got lock, enrolling $# source(s)" >> "$LOG"
+
+for URL in "$@"; do
+  echo "[$(date '+%F %T')] START $URL" >> "$LOG"
+  for i in $(seq 1 80); do
+    before=$(sqlite3 "$DB" "SELECT count(*) FROM tracks" 2>/dev/null || echo 0)
+    YTDLP="$YTDLP" AFP_DELAY="$DELAY" AFP_MAXTRACKS=0 ./afp_yt "$DB" "$URL" >> "$LOG" 2>&1
+    after=$(sqlite3 "$DB" "SELECT count(*) FROM tracks" 2>/dev/null || echo 0)
+    echo "[$(date '+%F %T')] pass $i: $before -> $after" >> "$LOG"
+    [ "$before" = "$after" ] && break
+  done
+done
+echo "[$(date '+%F %T')] DONE ($(sqlite3 "$DB" 'SELECT count(*) FROM tracks') tracks)" >> "$LOG"
