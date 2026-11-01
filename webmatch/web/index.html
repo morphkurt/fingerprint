@@ -65,8 +65,9 @@ function encodeWav(s,sr){
 }
 // decode + resample to 11025 mono; optionally cap seconds
 async function toMono(blob,secs){
-  const ac=new (window.AudioContext||window.webkitAudioContext)();
-  const a=await ac.decodeAudioData(await blob.arrayBuffer()); ac.close();
+  // decode in an OfflineAudioContext — never touches the audio device/renderer
+  const dec=new OfflineAudioContext(1,1,44100);
+  const a=await dec.decodeAudioData(await blob.arrayBuffer());
   const off=new OfflineAudioContext(1,Math.ceil(a.duration*11025),11025);
   const s=off.createBufferSource(); s.buffer=a; s.connect(off.destination); s.start();
   let pcm=(await off.startRendering()).getChannelData(0);
@@ -103,22 +104,23 @@ mic.onclick=async()=>{
   let stream;
   try{ stream=await navigator.mediaDevices.getUserMedia({audio:true}); }
   catch(e){ return show('<div class="card err">mic blocked: '+e+'</div>'); }
-  // beat-reactive visual
-  const ac=new (window.AudioContext||window.webkitAudioContext)();
-  try{await ac.resume();}catch(_){}
-  const an=ac.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55;
-  ac.createMediaStreamSource(stream).connect(an);
-  const freq=new Uint8Array(an.frequencyBinCount); let raf;
-  (function viz(){ an.getByteFrequencyData(freq); let e=0;for(let i=0;i<14;i++)e+=freq[i]; e/=14*255;
-    mic.style.transform='scale('+(1+e*0.55).toFixed(3)+')';
-    mic.style.background='rgba(255,255,255,'+(0.16+e*0.32).toFixed(3)+')'; raf=requestAnimationFrame(viz); })();
   tw.classList.add('rec'); tap.textContent='Listening…';
+  let fin=false, poll=0, hard=0, raf=0, vizCtx=null;
+  // beat-reactive visual — best-effort; if WebAudio errors, CSS rings still pulse
+  try{
+    vizCtx=new (window.AudioContext||window.webkitAudioContext)(); await vizCtx.resume();
+    const an=vizCtx.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55;
+    vizCtx.createMediaStreamSource(stream).connect(an);
+    const freq=new Uint8Array(an.frequencyBinCount);
+    (function viz(){ if(fin)return; an.getByteFrequencyData(freq); let e=0;for(let i=0;i<14;i++)e+=freq[i]; e/=14*255;
+      mic.style.transform='scale('+(1+e*0.55).toFixed(3)+')';
+      mic.style.background='rgba(255,255,255,'+(0.16+e*0.32).toFixed(3)+')'; raf=requestAnimationFrame(viz); })();
+  }catch(_){}
 
   const rec=new MediaRecorder(stream), chunks=[];
   rec.ondataavailable=e=>{ if(e.data&&e.data.size) chunks.push(e.data); };
-  let fin=false, poll=0, hard=0;
-  const cleanup=()=>{ fin=true; cancelAnimationFrame(raf); clearInterval(poll); clearTimeout(hard);
-    try{rec.state!=='inactive'&&rec.stop();}catch(_){} ac.close().catch(()=>{});
+  const cleanup=()=>{ fin=true; if(raf)cancelAnimationFrame(raf); clearInterval(poll); clearTimeout(hard);
+    try{rec.state!=='inactive'&&rec.stop();}catch(_){} if(vizCtx)vizCtx.close().catch(()=>{});
     stream.getTracks().forEach(t=>t.stop());
     mic.style.transform=''; mic.style.background=''; tw.classList.remove('rec'); tap.textContent='Tap to identify'; };
 
