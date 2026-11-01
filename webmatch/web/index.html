@@ -73,6 +73,13 @@ async function toMono(blob,secs){
   if(secs){const cap=Math.min(pcm.length,secs*11025); if(cap<pcm.length) pcm=pcm.subarray(0,cap);}
   return pcm;
 }
+// resample raw mono samples (fromRate) → Float32 @11025
+async function resample(samples,fromRate){
+  const off=new OfflineAudioContext(1,Math.ceil(samples.length/fromRate*11025),11025);
+  const buf=off.createBuffer(1,samples.length,fromRate); buf.copyToChannel(samples,0);
+  const s=off.createBufferSource(); s.buffer=buf; s.connect(off.destination); s.start();
+  return (await off.startRendering()).getChannelData(0);
+}
 // in-browser fingerprint (pure JS) → hash JSONL
 async function fpBlob(blob){ return afp(await toMono(blob,25)); }
 async function post(url,body){show('<span class=spin>identifying…</span>');
@@ -90,30 +97,55 @@ async function matchFile(f){
   let blob; try{blob=encodeWav(await toMono(f,25),11025);}catch(e){blob=f;}
   return post('/match',blob);
 }
-// mic
+// mic — listen continuously; fingerprint audio-so-far on-device every ~1.2s
+// and lock on the instant it's confident (progressive, early-stop).
 mic.onclick=async()=>{
-  try{
-    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
-    // beat-reactive visual: scale the circle to live bass energy
-    const ac=new (window.AudioContext||window.webkitAudioContext)();
-    const an=ac.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55;
-    ac.createMediaStreamSource(stream).connect(an);
-    const freq=new Uint8Array(an.frequencyBinCount); let raf;
-    (function viz(){
-      an.getByteFrequencyData(freq);
-      let e=0; for(let i=0;i<14;i++) e+=freq[i]; e=e/(14*255);        // 0..1 bass
-      mic.style.transform='scale('+(1+e*0.55).toFixed(3)+')';
-      mic.style.background='rgba(255,255,255,'+(0.16+e*0.32).toFixed(3)+')';
-      raf=requestAnimationFrame(viz);
-    })();
-    const stopViz=()=>{cancelAnimationFrame(raf);ac.close().catch(()=>{});mic.style.transform='';mic.style.background='';};
-    const rec=new MediaRecorder(stream),chunks=[];
-    rec.ondataavailable=e=>chunks.push(e.data);
-    rec.onstop=()=>{stopViz();identify(new Blob(chunks));stream.getTracks().forEach(t=>t.stop());
-      tw.classList.remove('rec');tap.textContent='Tap to identify';};
-    rec.start();tw.classList.add('rec');tap.textContent='Listening…';
-    setTimeout(()=>rec.stop(),8000);
-  }catch(e){show('<div class="card err">mic blocked: '+e+'</div>')}
+  let stream;
+  try{ stream=await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch(e){ return show('<div class="card err">mic blocked: '+e+'</div>'); }
+  const ac=new (window.AudioContext||window.webkitAudioContext)();
+  const sr=ac.sampleRate, src=ac.createMediaStreamSource(stream);
+  // beat-reactive visual
+  const an=ac.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.55; src.connect(an);
+  const freq=new Uint8Array(an.frequencyBinCount); let raf;
+  (function viz(){ an.getByteFrequencyData(freq); let e=0;for(let i=0;i<14;i++)e+=freq[i]; e/=14*255;
+    mic.style.transform='scale('+(1+e*0.55).toFixed(3)+')';
+    mic.style.background='rgba(255,255,255,'+(0.16+e*0.32).toFixed(3)+')'; raf=requestAnimationFrame(viz); })();
+  tw.classList.add('rec'); tap.textContent='Listening…';
+  let fin=false, poll=0, hard=0;
+  const cleanup=()=>{ fin=true; cancelAnimationFrame(raf); clearInterval(poll); clearTimeout(hard);
+    try{src.disconnect();}catch(_){} ac.close().catch(()=>{}); stream.getTracks().forEach(t=>t.stop());
+    mic.style.transform=''; mic.style.background=''; tw.classList.remove('rec'); tap.textContent='Tap to identify'; };
+
+  // no on-device fingerprinter → fall back to one-shot 8s audio upload
+  if(!(afp&&wasmck.checked)){
+    const rec=new MediaRecorder(stream),ch=[]; rec.ondataavailable=e=>ch.push(e.data);
+    rec.onstop=()=>{cleanup();post('/match',new Blob(ch));};
+    rec.start(); hard=setTimeout(()=>rec.stop(),8000); return;
+  }
+
+  // capture PCM into parts[] (silent sink so no feedback)
+  const parts=[], spx=ac.createScriptProcessor(4096,1,1), zero=ac.createGain(); zero.gain.value=0;
+  spx.onaudioprocess=ev=>parts.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+  src.connect(spx); spx.connect(zero); zero.connect(ac.destination);
+
+  let busy=false;
+  async function attempt(final){
+    if(busy||fin) return; busy=true;
+    try{
+      const n=parts.reduce((a,c)=>a+c.length,0);
+      if(n/sr>=3){
+        const all=new Float32Array(n); let o=0; for(const c of parts){all.set(c,o);o+=c.length;}
+        const pcm=await resample(all,sr);
+        const r=await fetch('/matchfp',{method:'POST',body:afp(pcm)});
+        const j=await r.json();
+        if(!fin&&(j.match||final)){ cleanup(); render(j); return; }
+      } else if(final){ cleanup(); show('<div class="card none">too short</div>'); return; }
+    }catch(_){}
+    busy=false;
+  }
+  poll=setInterval(()=>attempt(false),1200);
+  hard=setTimeout(()=>attempt(true),12000);
 };
 // file pick + drag/drop
 $('pick').onclick=()=>file.click();
