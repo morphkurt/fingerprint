@@ -98,7 +98,11 @@ class H(http.server.BaseHTTPRequestHandler):
                             "-af", f"afingerprint=filename={jl}", "-f", "null", "/dev/null"],
                            check=True, timeout=300)
             if path == "/scan":
-                cmd = ["python3", "-u", SCAN, DB, jl, "--stream", "--window", "20", "--step", "10"]
+                qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                win = re.search(r"window=(\d+)", qs); stp = re.search(r"step=(\d+)", qs)
+                cmd = ["python3", "-u", SCAN, DB, jl, "--stream",
+                       "--window", win.group(1) if win else "10",
+                       "--step",   stp.group(1) if stp else "5"]
                 if "tempo=1" in self.path and os.path.exists(PL_DB):
                     cmd += ["--tempo", PL_DB]
                 self.send_response(200)
