@@ -1,0 +1,12 @@
+{
+	auto_https off
+	servers {
+		protocols h1 h2 h3
+	}
+}
+:8444 {
+	tls /certs/cert.pem /certs/key.pem
+	root * /srv
+	file_server
+	header Access-Control-Allow-Origin *
+}

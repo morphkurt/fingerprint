@@ -205,6 +205,61 @@ only *rights-matching* (catching any restream of anything) needs the full
 100M+ — and that's where the index design above, sharded across a cluster, earns
 its keep.
 
+## 8. Serving it from a CDN — with zero servers
+
+Here's the fun part. Because a lookup is just *"for each key, read its posting
+blob and vote,"* the whole index can live as **static files on a CDN**, queried by
+HTTP **`Range`** requests — **no database, no application server.** You export three
+immutable objects:
+
+- **`manifest.bin`** — `key → (byte offset, length)` into the blob file. It's
+  **~8 MB and bounded forever** (the `(f1,f2)` key space is a fixed 20 bits, no
+  matter how many tracks you enroll). Fetched once, cached.
+- **`postings.bin`** — every key's posting blob, concatenated. Read by `Range`.
+- **`titles`** — `track_id → title`, fetched once.
+
+The browser **fingerprints in pure JS** (bit-identical to the C filter), then for
+each query key issues one `Range: bytes=off-end` read against `postings.bin`, votes
+locally, and names the match. That's a Shazam with nothing behind it but a bucket.
+
+### Progressive early-stop
+
+Fetching *every* key is wasteful — one real query touched **3,218 keys / 175 MB**.
+So instead, fetch the **smallest (rarest) keys first**, in **geometrically growing
+rounds**, and **stop the moment the vote spike clears the confidence gate.** Rare
+keys are the most discriminative, so the true track racks up votes from a few cheap
+reads; the fat "hot" keys that dominate the bytes — but carry little information —
+are never fetched at all.
+
+How well does it work? Measured on clean 10-second clips, identifying against the
+live index purely over byte-range reads:
+
+| | per query |
+|---|---|
+| hit rate | **100 %** |
+| downloaded | **~0.8 MB** — vs 175 MB uncapped, **~200× less** |
+| range reads | **48** (vs 3,218) |
+| resolved within ≤ 1 MB | **94 %** of queries · ≤ 2 MB: **100 %** |
+
+So a clean query names a song by pulling **under a megabyte** off a CDN, usually in
+two rounds. The honest caveat: add **noise and a random clip offset** and the rare
+keys get corrupted, so early-stop falls through to the expensive hot keys — still
+often a correct hit, but pulling tens of MB with a thin margin (and the occasional
+miss when a random offset lands in a near-silent passage). Cheap on clean audio,
+graceful under degradation — and the "how much did we pull" is literally the dial.
+
+### What it costs
+
+On object storage with **zero egress** (Cloudflare R2), storage is trivial
+(~$10/mo for a million-track index). The real cost is **requests**, and two things
+tame it: the **power law** (everyone Shazams the same hits, so the edge cache hit
+rate is enormous) and progressive early-stop (~48 reads, not thousands). A
+planet-scale "name that song" lands in the **low thousands of dollars a month** —
+an order of magnitude under a database fleet, because you're renting storage and a
+CDN, not servers. Past a bounded catalog you keep the objects in S3 and move the
+scatter-gather into **stateless edge compute** (a Lambda/Worker that does the
+range-reads next to the data) — same files, the voting just moves off the client.
+
 ---
 
 ## Reproduce the figures

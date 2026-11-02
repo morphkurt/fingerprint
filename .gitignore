@@ -40,3 +40,7 @@ __pycache__/
 backups/
 catalog_links.csv
 *.tsv
+
+# generated static byte-range index (multi-GB postings.bin, etc.)
+static/idx/
+*.bin

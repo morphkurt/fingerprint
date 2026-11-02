@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Static byte-range Shazam</title>
+<style>
+  :root{--bg:#0b1020;--fg:#e8eefc;--accent:#4da3ff;--muted:#8aa0c8;--card:#141b31;}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 800px at 50% -10%,#1a2b4d 0,var(--bg) 60%),var(--bg);
+       color:var(--fg);font:15px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+       min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:28px 16px}
+  h1{font-size:22px;margin:.2em 0 0;font-weight:700}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:22px;text-align:center;max-width:620px}
+  .drop{width:min(560px,92vw);border:2px dashed #2b3a5e;border-radius:16px;background:var(--card);
+        padding:34px 20px;text-align:center;cursor:pointer;transition:.15s}
+  .drop.drag{border-color:var(--accent);background:#17213c}
+  .drop b{color:var(--accent)}
+  .ctl{width:min(560px,92vw);margin:18px 0;background:var(--card);border-radius:14px;padding:16px 18px}
+  .ctl label{display:flex;justify-content:space-between;font-size:13px;color:var(--muted)}
+  .ctl input[type=range]{width:100%;margin-top:10px;accent-color:var(--accent)}
+  .capval{color:var(--fg);font-weight:600}
+  .row{display:flex;gap:10px;margin-top:10px}
+  button{flex:1;background:var(--accent);color:#06101f;border:0;border-radius:10px;padding:11px;
+         font-weight:700;cursor:pointer;font-size:14px}
+  button.sec{background:#223052;color:var(--fg)}
+  button:disabled{opacity:.5;cursor:default}
+  .card{width:min(560px,92vw);margin-top:18px;background:var(--card);border-radius:14px;padding:18px;display:none}
+  .card.show{display:block}
+  .title{font-size:19px;font-weight:700}
+  .title.miss{color:#ff8a8a}
+  .meta{color:var(--muted);font-size:13px;margin-top:6px}
+  .stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:14px}
+  .stat{background:#0f1730;border-radius:10px;padding:10px;text-align:center}
+  .stat b{display:block;font-size:17px;color:var(--accent)}
+  .stat span{font-size:11px;color:var(--muted)}
+  .spin{display:inline-block;width:14px;height:14px;border:2px solid #2b3a5e;border-top-color:var(--accent);
+        border-radius:50%;animation:s .7s linear infinite;vertical-align:-2px}
+  @keyframes s{to{transform:rotate(360deg)}}
+  code{color:var(--accent)}
+</style>
+</head>
+<body>
+  <h1>🎵 Static byte-range Shazam</h1>
+  <div class="sub">No application server — the browser fingerprints the audio, then fetches only the
+     matching posting blobs from a static <code>postings.bin</code> via HTTP <code>Range</code> requests,
+     and votes locally — fetching smallest/rarest keys first in growing rounds, stopping the moment
+     it's confident. Drag a clip in and watch which round it resolves in, and how little it pulled.</div>
+
+  <label class="drop" id="drop">
+    <input type="file" id="file" accept="audio/*" hidden>
+    <span id="dropmsg">Drop an audio clip here, or <b>click to choose</b></span>
+  </label>
+
+  <div class="ctl">
+    <label>Safety ceiling — never fetch a blob larger than&nbsp; <span class="capval" id="capval">50 KB</span></label>
+    <input type="range" id="cap" min="0" max="200" value="50" step="2">
+    <label style="margin-top:6px;font-size:11px">Progressive early-stop pulls smallest/rarest keys first and stops the instant it's confident — so this ceiling only bounds the worst case (non-matches). 0 = no ceiling.</label>
+    <div class="row">
+      <button id="go" disabled>Identify</button>
+      <button id="mic" class="sec">🎤 10 s mic</button>
+    </div>
+  </div>
+
+  <div class="card" id="card">
+    <div class="title" id="rtitle">—</div>
+    <div class="meta" id="rmeta"></div>
+    <div class="stats">
+      <div class="stat"><b id="sreads">–</b><span>range reads</span></div>
+      <div class="stat"><b id="sbytes">–</b><span>MB fetched</span></div>
+      <div class="stat"><b id="stime">–</b><span>seconds</span></div>
+    </div>
+  </div>
+
+<script type="module">
+import { fingerprintLandmarks } from './afp_core.js';
+const HOP = 512/11025;
+const $ = id => document.getElementById(id);
+let manifest=null, titles=null, lastPcm=null;
+
+const capEl=$('cap'), capval=$('capval');
+capEl.oninput=()=>capval.textContent = capEl.value==='0' ? 'uncapped' : capEl.value+' KB';
+
+async function loadMeta(){
+  if(manifest) return;
+  const [mb,tj]=await Promise.all([
+    fetch('./manifest.bin').then(r=>r.arrayBuffer()),
+    fetch('./titles.json').then(r=>r.json())
+  ]);
+  titles=tj; manifest=new Map();
+  const dv=new DataView(mb);
+  for(let o=0;o<mb.byteLength;o+=16)
+    manifest.set(dv.getUint32(o,true),[Number(dv.getBigUint64(o+4,true)),dv.getUint32(o+12,true)]);
+}
+async function toMono(blob,secs){
+  const dec=new OfflineAudioContext(1,1,44100);
+  const a=await dec.decodeAudioData(await blob.arrayBuffer());
+  const off=new OfflineAudioContext(1,Math.ceil(a.duration*11025),11025);
+  const s=off.createBufferSource(); s.buffer=a; s.connect(off.destination); s.start();
+  let pcm=(await off.startRendering()).getChannelData(0);
+  if(secs){const cap=Math.min(pcm.length,secs*11025); if(cap<pcm.length) pcm=pcm.subarray(0,cap);}
+  return pcm;
+}
+// concurrency-limited map (browser fires ~24 range requests at once, like a CDN client)
+async function pmap(items,fn,limit=24){
+  let i=0; const run=async()=>{ while(i<items.length){ const k=items[i++]; await fn(k);} };
+  await Promise.all(Array.from({length:limit},run));
+}
+
+function gate(votes){            // best (track,delta) + runner-up from a DIFFERENT track
+  let best=null,bv=0;
+  for(const [k,v] of votes) if(v>bv){ best=k; bv=v; }
+  const btid=best?best.split(',')[0]:null;
+  let runner=0;
+  for(const [k,v] of votes) if(k.split(',')[0]!==btid && v>runner) runner=v;
+  return { best, bv, runner, btid, ok: bv>=20 && bv>=2*runner };
+}
+
+async function identify(pcm){
+  await loadMeta();
+  const t0=performance.now();
+  const lms=fingerprintLandmarks(pcm);                 // [{frame,hash}]
+  const byKey=new Map();
+  for(const {frame,hash} of lms){
+    const key=Math.floor(hash/4096), dt=hash&0xFFF;    // key = hash>>>12
+    (byKey.get(key)||byKey.set(key,[]).get(key)).push({dt,frame});
+  }
+  // candidate keys present in the index, within the safety ceiling,
+  // ordered MOST-SELECTIVE first (smallest blob = rarest hash = cheapest + most discriminative)
+  const capBytes=(+capEl.value)*1024;
+  const cand=[];
+  for(const key of byKey.keys()){
+    const m=manifest.get(key); if(!m) continue;
+    const [off,len]=m;
+    if(capBytes && len>capBytes) continue;
+    cand.push({key,off,len});
+  }
+  cand.sort((a,b)=>a.len-b.len);
+
+  // progressive rounds: fetch a geometrically growing batch, vote, stop when gate clears
+  const votes=new Map(); let bytes=0,reads=0,round=0,i=0,batch=16,g={bv:0,runner:0};
+  while(i<cand.length){
+    round++;
+    const slice=cand.slice(i,i+batch); i+=batch; batch*=2;
+    await pmap(slice, async c=>{
+      const buf=await fetch('./postings.bin',{headers:{Range:`bytes=${c.off}-${c.off+c.len-1}`}}).then(r=>r.arrayBuffer());
+      bytes+=c.len; reads++;
+      const dv=new DataView(buf), qs=byKey.get(c.key);
+      for(let o=0;o+10<=buf.byteLength;o+=10){
+        const tid=dv.getUint32(o,true), dt=dv.getUint16(o+4,true), poff=dv.getUint32(o+6,true);
+        for(const q of qs) if(q.dt===dt){ const k=tid+','+(poff-q.frame); votes.set(k,(votes.get(k)||0)+1); }
+      }
+    }, 24);
+    g=gate(votes);
+    if(g.ok) break;                                    // early stop — don't fetch the rest
+  }
+  const delta=g.best?+g.best.split(',')[1]:0;
+  return { ok:g.ok, title:g.ok?titles[g.btid]:null, votes:g.bv, runner:g.runner, offset:delta*HOP,
+           reads, mb:bytes/1e6, secs:(performance.now()-t0)/1000, round, totalKeys:cand.length };
+}
+
+function render(r){
+  $('card').classList.add('show');
+  $('rtitle').className='title'+(r.ok?'':' miss');
+  $('rtitle').textContent = r.ok ? r.title : 'No confident match';
+  $('rmeta').textContent = r.ok
+    ? `votes ${r.votes} (runner-up ${r.runner}) · starts at ${r.offset.toFixed(1)}s · resolved in round ${r.round} (${r.reads}/${r.totalKeys} keys)`
+    : `top vote ${r.votes}, runner-up ${r.runner} — below floor after ${r.round} rounds (${r.reads}/${r.totalKeys} keys)`;
+  $('sreads').textContent=r.reads;
+  $('sbytes').textContent=r.mb.toFixed(2);
+  $('stime').textContent=r.secs.toFixed(2);
+}
+async function runWith(pcm){
+  lastPcm=pcm;
+  $('card').classList.add('show'); $('rtitle').innerHTML='<span class=spin></span> fetching postings…'; $('rmeta').textContent='';
+  try{ render(await identify(pcm)); }
+  catch(e){ $('rtitle').className='title miss'; $('rtitle').textContent='Error: '+e.message; }
+}
+
+// file drop / choose
+const drop=$('drop'), file=$('file');
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('drag')};
+drop.ondragleave=()=>drop.classList.remove('drag');
+drop.ondrop=async e=>{e.preventDefault();drop.classList.remove('drag');
+  if(e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);};
+file.onchange=()=>{ const f=file.files[0]; file.value=''; if(f) loadFile(f); };  // reset so re-picking the same file still fires
+async function loadFile(f){ $('go').disabled=false;
+  $('dropmsg').innerHTML=`loaded <b>${f.name}</b> — adjust ceiling &amp; hit Identify`;
+  runWith(await toMono(f,25)); }
+$('go').onclick=()=>lastPcm&&runWith(lastPcm);   // re-run at a new cap, no re-decode
+
+// mic: record 10s then identify
+$('mic').onclick=async()=>{
+  try{
+    const st=await navigator.mediaDevices.getUserMedia({audio:true});
+    const rec=new MediaRecorder(st); const chunks=[];
+    rec.ondataavailable=e=>chunks.push(e.data);
+    rec.onstop=async()=>{ st.getTracks().forEach(t=>t.stop());
+      runWith(await toMono(new Blob(chunks),25)); };
+    $('mic').textContent='● recording 10 s…'; rec.start();
+    setTimeout(()=>{rec.stop(); $('mic').textContent='🎤 10 s mic';},10000);
+  }catch(e){ alert('mic: '+e.message); }
+};
+</script>
+</body>
+</html>

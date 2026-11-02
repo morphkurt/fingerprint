@@ -193,6 +193,59 @@ At large scale the bottleneck is **lookup fan-out**, not storage. The levers (in
 
 ---
 
+## Serverless lookup: query straight off a CDN (no app server)
+
+The posting-list can be served as **static files over HTTP `Range`** — so the whole
+identification path runs with **no database and no application server**, just a
+fileserver/CDN. `static/afp_static_export.py` emits three immutable objects:
+
+| file | holds | fetched |
+|------|-------|---------|
+| `manifest.bin` | `key → (byte offset, length)` into the blob file | once, cached (**~8 MB, bounded** — the `(f1,f2)` key space is a fixed 20 bits regardless of catalog size) |
+| `postings.bin` | every key's posting blob, concatenated | per query, by `Range` |
+| `titles.bin`/`.json` | `track_id → title` | once, cached |
+
+A browser **fingerprints in pure JS** (bit-identical to the filter), then for each
+query key issues one `Range: bytes=off-end` read against `postings.bin`, votes
+locally, and resolves the title from the titles file. `static/` contains the
+exporter, a range-capable fileserver, a Caddy config (HTTP/2 + HTTP/3), and the
+page. HTTP/2/3 matters here: a query fans out into many small reads, which
+multiplex over one connection.
+
+### Progressive early-stop (the key optimization)
+Fetching *every* key is wasteful — one query touched **3,218 keys / 175 MB**. Instead,
+fetch **smallest/rarest keys first** (most selective, cheapest) in **geometrically
+growing rounds**, and **stop the instant the vote gate clears**. Rare keys are highly
+discriminative, so the true track accumulates votes fast while the fat "hot" keys —
+which dominate the bytes but add no new information — are never fetched.
+
+### Measured (clean 10 s self-recall, byte-range progressive lookup)
+
+| | per query |
+|---|---|
+| **hit rate** | **16/16 = 100 %** |
+| **downloaded** | **~0.8 MB** (vs 175 MB uncapped — **~200× less**) |
+| **range reads** | **48** (vs 3,218) |
+| within ≤1 MB | **94 %** of queries hit · ≤2 MB: **100 %** |
+
+So a clean query identifies a song by pulling **under a megabyte** off a CDN. Under
+**noise + a random clip offset**, the rare discriminative keys get corrupted, so
+early-stop falls through to the hot keys — still a correct hit, but far more bytes and
+a thinner margin (a −10 dB clip pulled ~32 MB, 23 votes). That tradeoff *is* the knob:
+cheap on clean audio, graceful (more bytes) when degraded.
+
+### Cost & scale
+On object storage with **zero egress** (Cloudflare R2), storage is trivial (~$10/mo for
+a 1 M-track index); the cost driver is **requests**, tamed by (a) the power-law cache
+hit rate — everyone queries the same hits — and (b) progressive early-stop's ~48
+reads/query. A planet-scale consumer "name that song" runs **low-thousands/mo**, an
+order of magnitude under a DB cluster. This client-pull model works up to a **bounded
+catalog / retention window** (posting-list length grows with #tracks); beyond that
+(100 M+ rights-matching) you keep S3 for storage but move the scatter-gather into
+**stateless edge compute** (Lambda/Worker), returning just the match.
+
+---
+
 ## Robustness (measured)
 
 | Condition | Result |
