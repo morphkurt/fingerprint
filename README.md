@@ -86,7 +86,17 @@ key = (f1<<10 | f2)  →  [ (track_id, dt, offset), ... ]
 
 `afp_pl tmatch` then scans a grid of tempo factors `r`; for each it keeps postings where `dt_db ≈ r·dt_q`, rescales the query offset by `r`, and votes. The ratio `r = dt_db/dt_q` **is** the tempo. Result: votes stay high and roughly flat across ±10 % tempo (where exact hashing collapses ~50×), and the detected tempo is reported.
 
-The posting-list layout is also the **read-optimized serving form** — it drops the separate hash index (storing each key once with co-located postings), making it ~2.7× smaller and ~8× faster to query. It's built as a periodic **compaction** of the row table (the row table stays the append-friendly ingest store — an LSM-style split, since posting lists are expensive to append to).
+The posting-list layout is also the **primary read-serving form**. `afp_pl lookup` is the exact-match path used by the web API and the mix scanner, with the *same* confidence gate as the row engine (vote floor + 2× margin over a different-track runner-up). Storing each `(f1,f2)` key once with its postings co-located — and **pruning pathologically common "hot" hashes** as it builds (low-frequency bass bins `f1<8 or f2<8`, and octave pairs `|f2−2·f1|≤1`; the same guard runs at ingest via `is_hot_hash`) — makes it dramatically leaner and faster.
+
+Measured on a real 5,000-track / 408 M-landmark catalog:
+
+| | row store (`music.db`) | posting-list (`music_pl.db`) |
+|---|---|---|
+| size | 13 GB | **3.4 GB** (~3.8× smaller) |
+| cold lookup (empty cache) | **96 s** | **0.9 s** (~100×) |
+| warm lookup | 6.4 s | 0.12 s (~50×) |
+
+The cold number is the one that matters at scale (the index stops fitting in RAM) — it's the difference between unusable and production-grade. It's built as a periodic **compaction** of the row table (which stays the append-friendly ingest store — an LSM-style split, since posting lists are expensive to append to).
 
 ---
 
@@ -97,9 +107,12 @@ The posting-list layout is also the **read-optimized serving form** — it drops
 | `af_afingerprint.c` | in-tree FFmpeg filter: audio → landmark-hash JSONL (the fingerprinter) |
 | `af_achroma.c` | in-tree FFmpeg filter: audio → 12-bin chromagram JSONL (experimental composition/cover features) |
 | `afp_db.c` | SQLite ingest + offset-voting lookup with the confidence gate |
-| `afp_pl.c` | posting-list index builder + lookup + `tmatch` (tempo-robust) |
+| `afp_pl.c` | posting-list index: builder (prunes hot hashes), exact `lookup` (with gate — the serving path), + `tmatch` (tempo-robust) |
 | `chroma_match.c` | experimental cover/version matcher over chromagrams |
 | `afp_add` `afp_yt` `afp_zophar` `afp_trickle` | enrollers (local file / YouTube / zophar.net / khinsider); all dedup on `video_id`, delete audio after fingerprinting |
+| `afp_billboard.py` | bulk enroller: scrapes Billboard Year-End Hot 100 (Wikipedia), resolves each to a YouTube id (`ytsearch1`), dedupes vs catalog, enrolls net-new |
+| `afp_scan.py` | mix/DJ-set scanner: sliding-window identification of every track in a long recording |
+| `afp_status` | catalog + enroll-queue dashboard |
 | `afp_query` | identify an audio file → track + offset |
 | `afp_listen` | identify live from the microphone (early-stops at high confidence) |
 | `afp_mixtest` | robustness harness: embed a known track in a host video ± noise and verify detection |
@@ -164,7 +177,7 @@ Measured at ~34 bytes/landmark, ~87 k landmarks/track (dense default settings):
 | ~1,200 tracks | ~3.4 GB | ~1.2 GB | ~0.7 s (grows ~linearly) |
 | 100,000 tracks | ~300 GB | ~110 GB | needs the levers below |
 
-At large scale the bottleneck is **lookup fan-out**, not storage. The levers (in order): query short clips not whole files; **posting-list** serving form; **aggregate votes in SQL** instead of userspace; **prune pathologically common hashes**; shard. Fingerprints can also be made far sparser (lower `peaks`/`fanout`) for ~5–8× less storage at some robustness cost — which is how production systems keep fingerprints at ~1–5 % of audio size.
+At large scale the bottleneck is **lookup fan-out**, not storage. The levers (in order): query short clips not whole files; the **posting-list serving form** (now the default — ~3.8× smaller, ~100× faster cold, see §8); **hot-hash pruning** (bass/octave bins, ~4 % of rows — *implemented*, applied at both build and ingest); **aggregate votes in SQL** instead of userspace; shard. Fingerprints can also be made far sparser (lower `peaks`/`fanout`) for ~5–8× less storage at some robustness cost — which is how production systems keep fingerprints at ~1–5 % of audio size.
 
 ---
 
