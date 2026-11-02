@@ -200,6 +200,32 @@ ax.set_title("Tempo robustness: exact hashing collapses, tmatch holds")
 ax.legend(loc="upper right", framealpha=0.95); ax.set_ylim(0, 400)
 fig.savefig(os.path.join(OUT, "5_tempo.png")); plt.close(fig)
 
+# ============================================================ 6. peak-picking window
+from matplotlib.patches import Rectangle
+NB_T, NB_F = 3, 8
+nt, nf = 15, 25
+cx, cy = 7, 12                      # candidate cell (frame, bin)
+gy, gx = np.mgrid[0:nf, 0:nt]
+field = (10 * np.exp(-(((gx - cx) / 2.2) ** 2 + ((gy - cy) / 3.0) ** 2))      # the peak
+         + 4 * np.exp(-(((gx - 2) / 1.5) ** 2 + ((gy - 20) / 2.0) ** 2))      # a distractor
+         + 0.6 * rng.standard_normal((nf, nt)) + 1.0)
+fig, ax = plt.subplots(figsize=(7.4, 4.4))
+im = ax.imshow(field, origin="lower", cmap="turbo", aspect="auto",
+               extent=[-0.5, nt - 0.5, -0.5, nf - 0.5])
+# the ±NB_TIME x ±NB_FREQ neighborhood
+ax.add_patch(Rectangle((cx - NB_T - 0.5, cy - NB_F - 0.5), 2 * NB_T + 1, 2 * NB_F + 1,
+                       fill=False, edgecolor="white", lw=2.4, zorder=5))
+ax.scatter([cx], [cy], marker="*", s=360, c="white", edgecolors="k", linewidths=0.8, zorder=6)
+ax.annotate("candidate", xy=(cx, cy), xytext=(cx + 2.4, cy + 5.5), color="white",
+            fontsize=10, fontweight="bold",
+            arrowprops=dict(arrowstyle="->", color="white", lw=1.5))
+ax.text(cx, cy - NB_F - 1.6, "±NB_FREQ = 8 bins", ha="center", color="white", fontsize=9)
+ax.text(cx + NB_T + 0.7, cy, "±NB_TIME\n= 3 frames", va="center", color="white", fontsize=9)
+ax.set_xlabel("time frame"); ax.set_ylabel("frequency bin")
+ax.set_title("Peak test: local max over a ±3-frame × ±8-bin window,  and  > 3× its mean")
+cb = fig.colorbar(im, ax=ax, pad=0.02); cb.set_label("magnitude")
+fig.savefig(os.path.join(OUT, "6_peakwindow.png")); plt.close(fig)
+
 print("wrote figures to", OUT)
 for fn in sorted(os.listdir(OUT)):
     print("  ", fn)

@@ -70,6 +70,48 @@ Why pair peaks instead of using them alone? Two reasons, both essential:
 One anchor fans out to several targets (panel a), so a few seconds of audio
 yields a few hundred landmarks — a compact, noise-robust summary.
 
+### Under the hood: how `f1` and `f2` are actually picked
+
+`f1` and `f2` are just the frequency bins of two paired peaks — so it comes down
+to *what counts as a peak*, and *which peaks get paired*.
+
+**Picking peaks.** Every STFT frame is scanned bin by bin, and a point has to
+pass two tests to survive:
+
+![Peak-picking window](figures/6_peakwindow.png)
+
+1. **Local maximum** — it must be the loudest point in a small 2-D neighborhood
+   around it: **±3 frames (~140 ms) × ±8 bins (~86 Hz)**. If anything in that box
+   is louder, it's discarded. (The bright blob top-left in the figure is a
+   separate peak with its *own* window — it doesn't suppress the candidate.)
+2. **Contrast over noise** — its magnitude must exceed **3× the mean** of that
+   same neighborhood, so faint bumps in quiet or noisy regions never become
+   landmarks.
+
+Only the **12 strongest** survivors per frame are kept. Each is just
+`(frame, bin, magnitude)` — and the `bin` is a 10-bit frequency index (each bin ≈
+11025 ÷ 1024 ≈ **10.8 Hz**). That `bin` is what ends up as an `f1` or an `f2`.
+
+**Pairing.** Every peak gets a turn as an **anchor** (`f1`); we then scan *later*
+peaks as candidate **targets** (`f2`), keeping only ones that are local in both
+axes — within **40 frames (~1.9 s)** ahead and **80 bins (~860 Hz)** in
+frequency — and we stop after **5** targets per anchor:
+
+```c
+dt = target.frame - anchor.frame;
+if (dt <= 0)                         continue;   // target must be later
+if (dt > 40)                         break;      // ...but nearby in time
+if (abs(target.bin - anchor.bin) > 80) continue; // ...and nearby in frequency
+// emit:  f1 = anchor.bin,  f2 = target.bin,  Δt = dt
+```
+
+Those limits aren't arbitrary: a short time/frequency gap means both peaks tend
+to survive *together* under noise, the fan-out of 5 adds redundancy (if some
+targets are masked, others still match), and bounding `Δt` keeps it inside its
+12-bit field. The net effect — `f1` and `f2` are always **two loud, co-occurring,
+nearby spectral peaks**: a relationship rare enough to identify a song, robust
+enough to survive a phone mic.
+
 ## 3. Matching by offset voting
 
 Now the elegant part. To identify a query clip, we fingerprint it the same way,
