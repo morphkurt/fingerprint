@@ -228,11 +228,24 @@ which dominate the bytes but add no new information — are never fetched.
 | **range reads** | **48** (vs 3,218) |
 | within ≤1 MB | **94 %** of queries hit · ≤2 MB: **100 %** |
 
-So a clean query identifies a song by pulling **under a megabyte** off a CDN. Under
-**noise + a random clip offset**, the rare discriminative keys get corrupted, so
-early-stop falls through to the hot keys — still a correct hit, but far more bytes and
-a thinner margin (a −10 dB clip pulled ~32 MB, 23 votes). That tradeoff *is* the knob:
-cheap on clean audio, graceful (more bytes) when degraded.
+So a clean query identifies a song by pulling **under a megabyte** off a CDN. The
+catch: that's *clean* audio. With **−10 dB white noise + a random clip offset** (a
+realistic mic query), the rare discriminative keys get corrupted, so early-stop can't
+fire early and falls through to the hot keys — hit rate drops to **13/15 ≈ 87 %** and
+the cost jumps **10–100×**:
+
+| download budget | clean | noise −10 dB + random offset |
+|---|---|---|
+| ≤ 1 MB | 94 % | 0 % |
+| ≤ 2 MB | 100 % | 7 % |
+| ≤ 10 MB | 100 % | 47 % |
+| ≤ 50 MB | 100 % | 80 % |
+| any | 100 % | 87 % |
+
+(The 2 misses were random offsets landing in near-silent passages — nothing to match.)
+So the bytes pulled *is* the knob: cheap on clean audio, graceful-but-expensive under
+noise. A production deployment would tune the safety ceiling and accept the
+degraded-query cost, or cap posting-lists to bound the worst case.
 
 ### Cost & scale
 On object storage with **zero egress** (Cloudflare R2), storage is trivial (~$10/mo for

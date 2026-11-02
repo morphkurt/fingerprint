@@ -226,6 +226,24 @@ ax.set_title("Peak test: local max over a ±3-frame × ±8-bin window,  and  > 3
 cb = fig.colorbar(im, ax=ax, pad=0.02); cb.set_label("magnitude")
 fig.savefig(os.path.join(OUT, "6_peakwindow.png")); plt.close(fig)
 
+# ============================================================ 7. hit rate vs download budget
+budgets = [0.5, 1, 2, 5, 10, 50, 100, 250]          # MB (log)
+clean   = [0,   94, 100,100,100,100, 100, 100]      # measured, clean 10s self-recall
+noisy   = [0,   0,  7,  33, 47, 80,  87,  87]        # measured, 10s + random offset + -10dB
+fig, ax = plt.subplots(figsize=(7.6, 4.3))
+ax.axvspan(0.6, 1.4, color="#d9f2d9", zorder=0, label="clean sweet-spot (~1 MB)")
+ax.plot(budgets, clean, "-o", color="#2ca02c", lw=2.2, ms=6, label="clean audio")
+ax.plot(budgets, noisy, "-s", color="#d62728", lw=2.2, ms=6, label="+ noise (−10 dB) + random offset")
+ax.set_xscale("log")
+ax.set_xticks([0.5,1,2,5,10,50,100,250]); ax.set_xticklabels(["0.5","1","2","5","10","50","100","250"])
+ax.set_xlabel("download budget per query  (MB, log scale)")
+ax.set_ylabel("% of queries correctly identified")
+ax.set_ylim(-3, 103)
+ax.set_title("Hit rate vs CDN bytes pulled: early-stop is cheap on clean audio, costlier under noise")
+ax.axhline(100, color="#888", lw=0.8, ls=":")
+ax.legend(loc="lower right", framealpha=0.95)
+fig.savefig(os.path.join(OUT, "7_budget.png")); plt.close(fig)
+
 print("wrote figures to", OUT)
 for fn in sorted(os.listdir(OUT)):
     print("  ", fn)

@@ -242,11 +242,18 @@ live index purely over byte-range reads:
 | resolved within ≤ 1 MB | **94 %** of queries · ≤ 2 MB: **100 %** |
 
 So a clean query names a song by pulling **under a megabyte** off a CDN, usually in
-two rounds. The honest caveat: add **noise and a random clip offset** and the rare
-keys get corrupted, so early-stop falls through to the expensive hot keys — still
-often a correct hit, but pulling tens of MB with a thin margin (and the occasional
-miss when a random offset lands in a near-silent passage). Cheap on clean audio,
-graceful under degradation — and the "how much did we pull" is literally the dial.
+two rounds. The honest caveat: add **−10 dB noise and a random clip offset** (a
+realistic mic query) and the rare keys get corrupted, so early-stop can't fire early
+and falls through to the expensive hot keys. Hit rate drops to **87 %** and the cost
+jumps **10–100×** — only 7 % of queries resolve within 2 MB, ~half within 10 MB, and
+two missed entirely (a random offset into a near-silent passage, plus noise, leaves
+nothing to match):
+
+![Hit rate vs download budget](figures/7_budget.png)
+
+Cheap on clean audio, graceful-but-expensive under noise — and "how many bytes did we
+pull" is literally the dial. A production system tunes the safety ceiling to trade
+worst-case bandwidth against recall.
 
 ### What it costs
 
