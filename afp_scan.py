@@ -24,7 +24,8 @@ def _write(sub):
 
 def lookup_exact(db, sub):
     p = _write(sub)
-    out = subprocess.run([AFP_DB, "lookup", db, p, str(HOP)], capture_output=True, text=True).stdout
+    # db is the compact posting-list (afp_pl lookup == afp_db lookup output + gate)
+    out = subprocess.run([AFP_PL, "lookup", db, p, str(HOP)], capture_output=True, text=True).stdout
     os.unlink(p)
     m = re.search(r'track #\d+ "(.*?)"\s+votes=(\d+)\s+total_hits=\d+\s+delta=(-?\d+)', out)
     if m and "no confident" not in out:

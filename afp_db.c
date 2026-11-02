@@ -38,6 +38,17 @@ static int field_u(const char *line, const char *key, uint64_t *out)
     return 0;
 }
 
+/* Hot-hash guard — drop dominant/low-discriminative landmarks at ingest.
+ * hash = (f1<<22)|(f2<<12)|dt.  MUST match afp_pl.c key_is_hot exactly. */
+static inline int is_hot_hash(uint32_t hash)
+{
+    int f1 = (int)((hash >> 22) & 0x3FF);
+    int f2 = (int)((hash >> 12) & 0x3FF);
+    if (f1 < 8 || f2 < 8) return 1;
+    int d = f2 - 2 * f1; if (d < 0) d = -d;
+    return d <= 1;
+}
+
 static int parse_line(const char *line, uint32_t *hash, int64_t *frame)
 {
     uint64_t h, f;
@@ -83,6 +94,7 @@ static int cmd_ingest(sqlite3 *db, const char *path, const char *source,
     while (fgets(line, sizeof(line), fp)) {
         uint32_t hash; int64_t frame;
         if (parse_line(line, &hash, &frame) < 0) continue;
+        if (is_hot_hash(hash)) continue;   /* skip bass/octave (see afp_pl.c) */
         sqlite3_bind_int64(ins, 1, (int64_t)hash);
         sqlite3_bind_int64(ins, 2, track_id);
         sqlite3_bind_int64(ins, 3, frame);

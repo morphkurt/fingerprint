@@ -35,3 +35,8 @@ webmatch/*.log
 # python bytecode
 __pycache__/
 *.pyc
+
+# local backups + data dumps (never commit — includes multi-GB DB snapshots)
+backups/
+catalog_links.csv
+*.tsv

@@ -30,6 +30,20 @@ static void put_posting(uint8_t *p, uint32_t tid, uint16_t dt, uint32_t off)
     memcpy(p+6, &off, 4);
 }
 
+/* Hot-hash prune, applied at build time so the posting-list is born lean.
+ * key = hash>>12 = (f1<<10)|f2.  Dropped:
+ *   bass   - f1<8 or f2<8          (dominant low-freq buckets, ~3.3% of rows)
+ *   octave - |f2 - 2*f1| <= 1      (harmonic doublings, non-discriminative)
+ * MUST stay identical to the ingest-side guard in afp_db.c (is_hot_hash). */
+static inline int key_is_hot(int64_t key)
+{
+    int f1 = (int)((key >> 10) & 0x3FF);
+    int f2 = (int)(key & 0x3FF);
+    if (f1 < 8 || f2 < 8) return 1;
+    int d = f2 - 2 * f1; if (d < 0) d = -d;
+    return d <= 1;
+}
+
 static int cmd_build(sqlite3 *db)
 {
     sqlite3_stmt *sel, *ins;
@@ -37,7 +51,7 @@ static int cmd_build(sqlite3 *db)
     int have = 0;
     uint8_t *buf = NULL;
     size_t cap = 0, len = 0;
-    long keys = 0, posts = 0;
+    long keys = 0, posts = 0, pruned = 0;
 
     /* dst gets its own postings + a copy of the source tracks dimension table.
      * Every name is schema-qualified (main. = dst, src. = attached source) so
@@ -60,6 +74,8 @@ static int cmd_build(sqlite3 *db)
         int64_t key = h >> 12;
         uint16_t dt = (uint16_t)(h & 4095);
 
+        if (key_is_hot(key)) { pruned++; continue; }   /* prune bass/octave as we build */
+
         if (have && key != cur_key) {
             sqlite3_bind_int64(ins, 1, cur_key);
             sqlite3_bind_blob(ins, 2, buf, len, SQLITE_STATIC);
@@ -80,7 +96,7 @@ static int cmd_build(sqlite3 *db)
     sqlite3_finalize(sel); sqlite3_finalize(ins);
     sqlite3_exec(db, "COMMIT;", 0, 0, 0);
     free(buf);
-    fprintf(stderr, "built %ld keys / %ld postings\n", keys, posts);
+    fprintf(stderr, "built %ld keys / %ld postings (pruned %ld hot rows)\n", keys, posts, pruned);
     return 0;
 }
 
@@ -138,12 +154,30 @@ static int cmd_lookup(sqlite3 *db, const char *path, double hop, int dt_tol)
     sqlite3_finalize(q);
     if (fp != stdin) fclose(fp);
 
-    if (!n) { printf("no match (0 landmarks hit)\n"); free(m); return 0; }
+    if (!n) { printf("no confident match (0 landmarks hit)\n"); free(m); return 0; }
     qsort(m, n, sizeof(*m), cmp_match);
+
+    /* pass 1: tallest (track,delta) run overall */
     size_t best_len = 0, run = 1, best_i = 0;
     for (size_t i = 1; i <= n; i++) {
         if (i < n && m[i].track_id == m[i-1].track_id && m[i].delta == m[i-1].delta) run++;
         else { if (run > best_len) { best_len = run; best_i = i - run; } run = 1; }
+    }
+    int64_t best_track = m[best_i].track_id;
+
+    /* pass 2: tallest run belonging to a DIFFERENT track (runner-up) */
+    size_t second_len = 0; run = 1;
+    for (size_t i = 1; i <= n; i++) {
+        if (i < n && m[i].track_id == m[i-1].track_id && m[i].delta == m[i-1].delta) run++;
+        else { if (m[i-1].track_id != best_track && run > second_len) second_len = run; run = 1; }
+    }
+
+    /* confidence gate (mirrors afp_db): vote floor + 2x margin over runner-up */
+    long minv = 20; { const char *e = getenv("AFP_MINVOTES"); if (e && atoi(e) > 0) minv = atoi(e); }
+    if ((long)best_len < minv || !(second_len == 0 || (double)best_len >= 2.0 * second_len)) {
+        printf("no confident match (best was track #%lld with only %zu votes, runner-up %zu)\n",
+               (long long)best_track, best_len, second_len);
+        free(m); return 0;
     }
     sqlite3_stmt *t; const char *name = "?";
     sqlite3_prepare_v2(db, "SELECT title FROM tracks WHERE id=?", -1, &t, 0);

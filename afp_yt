@@ -15,7 +15,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FFMPEG="${FFMPEG:-/Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg}"
+# our custom ffmpeg (has the afingerprint filter): take $FFMPEG, else the first
+# of these that exists — guns build, mac build, then PATH as a last resort.
+FFMPEG="${FFMPEG:-$(command -v "$HOME/ffmpeg-src/ffmpeg" /Users/damitha/work/code.ffmpeg.org/FFmpeg/ffmpeg ffmpeg 2>/dev/null | head -1)}"
 AFP_DB="${AFP_DB:-$HERE/afp_db}"
 YTDLP="${YTDLP:-$(command -v /usr/local/bin/yt-dlp yt-dlp 2>/dev/null | head -1)}"
 DELAY="${AFP_DELAY:-2}"
@@ -23,6 +25,7 @@ MAXTRACKS="${AFP_MAXTRACKS:-0}"
 KEEP="${AFP_KEEP:-0}"
 
 [ $# -ge 2 ] || { echo "usage: $(basename "$0") <db> <url>..." >&2; exit 2; }
+[ -x "$FFMPEG" ] || { echo "FATAL: no ffmpeg with afingerprint (FFMPEG='$FFMPEG'); set FFMPEG=" >&2; exit 3; }
 DB="$1"; shift
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/afp_yt.XXXXXX")"
@@ -65,7 +68,7 @@ for url in "$@"; do
             echo "   fingerprint fail: $title" >&2; rm -f "$mp3" "$jl"; continue
         fi
         lc="$(wc -l < "$jl" | tr -d ' ')"
-        "$AFP_DB" ingest "$DB" "$jl" youtube "$id" "${title:-$id}" >/dev/null 2>&1
+        "$AFP_DB" ingest "$DB" "$jl" "${AFP_SOURCE:-youtube}" "$id" "${title:-$id}" >/dev/null 2>&1
         [ "$KEEP" = "1" ] || rm -f "$mp3"
         rm -f "$jl"
         done_tracks=$((done_tracks+1))

@@ -20,6 +20,7 @@ HERE   = os.path.dirname(os.path.abspath(__file__))
 WEB    = os.path.join(HERE, "web")
 FF     = os.environ.get("FFMPEG",      f"{HOME}/ffmpeg-src/ffmpeg")
 AFP_DB = os.environ.get("AFP_DB",      f"{HOME}/audio_fingerprint/afp_db")
+AFP_PL = os.environ.get("AFP_PL",      f"{HOME}/audio_fingerprint/afp_pl")
 DB     = os.environ.get("AFP_MUSIC_DB",f"{HOME}/audio_fingerprint/music.db")
 CERT   = os.environ.get("WEBMATCH_CERT", os.path.join(HERE, "cert.pem"))
 KEY    = os.environ.get("WEBMATCH_KEY",  os.path.join(HERE, "key.pem"))
@@ -82,7 +83,7 @@ class H(http.server.BaseHTTPRequestHandler):
             jl2 = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
             jl2.write(data); jl2.close()
             try:
-                out = subprocess.run([AFP_DB, "lookup", DB, jl2.name, str(HOP)],
+                out = subprocess.run([AFP_PL, "lookup", PL_DB, jl2.name, str(HOP)],
                                      capture_output=True, text=True, timeout=120).stdout.strip()
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}))
@@ -96,7 +97,7 @@ class H(http.server.BaseHTTPRequestHandler):
             jl2.write(data); jl2.close()
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             win = re.search(r"window=(\d+)", qs); stp = re.search(r"step=(\d+)", qs)
-            cmd = ["python3", "-u", SCAN, DB, jl2.name, "--stream",
+            cmd = ["python3", "-u", SCAN, PL_DB, jl2.name, "--stream",
                    "--window", win.group(1) if win else "10",
                    "--step",   stp.group(1) if stp else "5"]
             self.send_response(200)
@@ -121,7 +122,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if path == "/scan":
                 qs = self.path.split("?", 1)[1] if "?" in self.path else ""
                 win = re.search(r"window=(\d+)", qs); stp = re.search(r"step=(\d+)", qs)
-                cmd = ["python3", "-u", SCAN, DB, jl, "--stream",
+                cmd = ["python3", "-u", SCAN, PL_DB, jl, "--stream",
                        "--window", win.group(1) if win else "10",
                        "--step",   stp.group(1) if stp else "5"]
                 if "tempo=1" in self.path and os.path.exists(PL_DB):
@@ -137,7 +138,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 finally:
                     proc.wait()
                 return
-            out = subprocess.run([AFP_DB, "lookup", DB, jl, str(HOP)],
+            out = subprocess.run([AFP_PL, "lookup", PL_DB, jl, str(HOP)],
                                  capture_output=True, text=True, timeout=120).stdout.strip()
         except Exception as e:
             return self._send(500, json.dumps({"error": str(e)}))

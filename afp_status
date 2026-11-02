@@ -1,0 +1,19 @@
+#!/bin/bash
+# afp_status - enroll/catalog dashboard
+cd "$(dirname "$0")"
+DB=music.db
+echo "======== audio-fingerprint status $(date "+%H:%M:%S") ========"
+tr=$(sqlite3 $DB "SELECT count(*) FROM tracks" 2>/dev/null)
+pl=$(sqlite3 music_pl.db "SELECT count(*) FROM tracks" 2>/dev/null)
+echo "catalog : $tr tracks enrolled   |   $pl live in app (gap: $((tr-pl)) pending rebuild)"
+echo "disk    : $(df -h / | awk "NR==2{print \$4\" free (\"\$5\" used)\"}")"
+echo "goal    : 10000   progress: $tr  [$(( tr*100/10000 ))%]"
+echo
+echo "-- active now --"
+cur=$(for p in "[a]fp_yt"; do pgrep -af "$p"; done | head -1)
+[ -n "$cur" ] && echo "enrolling (afp_yt running)" || echo "idle (nothing downloading)"
+echo "queue depth : $(pgrep -fc "[a]fp_enroll") afp_enroll job(s) + $([ -n "$(pgrep -f "[a]fp_billboard")" ] && echo "1 billboard" || echo "0 billboard") waiting/running"
+echo
+echo "-- billboard.log (year-end scraper) --"; tail -3 billboard.log 2>/dev/null
+echo
+echo "-- enroll.log (last 6 tracks) --"; grep -E "^\s+\+ " enroll.log 2>/dev/null | tail -6
