@@ -77,16 +77,28 @@ noise (wrong track):     deltas = [12,940,377,5,1123]     → flat   → ignored
 ### 7. Confidence
 A result is only reported when the top bin clears an **absolute vote floor** (`AFP_MINVOTES`, default 20) **and** beats the runner-up track by a **2× margin**. Otherwise it prints `no confident match`. This cleanly rejects noise / unknown / different-recording queries that would otherwise surface a meaningless "best" guess.
 
-### 8. Tempo-robust matching
-Exact hashing is tempo-blind: a stretch changes every `dt` → different hash → miss. The fix uses a **posting-list** layout keyed on just `(f1,f2)` with `dt` stored *in* each posting:
+### 8. The posting-list index (serving form + tempo-robust matching)
+The row store (§5) is the append-friendly ingest form, but at scale it's slow to query and bloated. The **posting-list** is a read-optimized index built as a periodic compaction of it — and it's also what makes tempo-robustness possible. It's keyed on just `(f1,f2)`, with `dt` stored *in* each posting rather than baked into the key:
 
 ```
-key = (f1<<10 | f2)  →  [ (track_id, dt, offset), ... ]
+postings(key INTEGER PRIMARY KEY, data BLOB)
+
+key  = (f1<<10 | f2)     # dt dropped OUT of the key → one row per distinct (f1,f2)
+data = concatenated 10-byte postings:  [ track_id:u32 | dt:u16 | offset:u32 ] × N
 ```
 
-`afp_pl tmatch` then scans a grid of tempo factors `r`; for each it keeps postings where `dt_db ≈ r·dt_q`, rescales the query offset by `r`, and votes. The ratio `r = dt_db/dt_q` **is** the tempo. Result: votes stay high and roughly flat across ±10 % tempo (where exact hashing collapses ~50×), and the detected tempo is reported.
+Each distinct `(f1,f2)` pair is stored **once**, with all of its landmarks packed into a single blob — instead of one indexed row per landmark. A lookup:
 
-The posting-list layout is also the **primary read-serving form**. `afp_pl lookup` is the exact-match path used by the web API and the mix scanner, with the *same* confidence gate as the row engine (vote floor + 2× margin over a different-track runner-up). Storing each `(f1,f2)` key once with its postings co-located — and **pruning pathologically common "hot" hashes** as it builds (low-frequency bass bins `f1<8 or f2<8`, and octave pairs `|f2−2·f1|≤1`; the same guard runs at ingest via `is_hot_hash`) — makes it dramatically leaner and faster.
+1. fingerprint the query → `(hash, frame)`; for each, split `key = hash>>12` and `dt_q = hash & 0xFFF`;
+2. **one** B-tree probe on `key` returns **one contiguous blob** (every landmark sharing that `(f1,f2)`);
+3. walk its 10-byte postings, keep those with `dt == dt_q` — the **dt gate**, which restores the exactness we dropped from the key — and vote `delta = offset − frame` per `track_id`;
+4. the tallest `(track_id, delta)` bin wins, under the same confidence gate.
+
+This is **~3.8× smaller** (the key is stored ~74 k times, not baked into 408 M duplicated hashes; there's no separate index — the key *is* the rowid; postings are 10 packed bytes with no per-row overhead) and **~100× faster on a cold cache**: in the row store a popular hash scatters thousands of rows across a 13 GB index → thousands of random seeks per query; here each key is **one sequential blob read**, and 3.4 GB stays cache-resident.
+
+Because `dt` lives *inside* the posting rather than in the key, the one structure serves both **exact** lookup (`dt == dt_q`) and **tempo-robust** matching: `afp_pl tmatch` scans a grid of tempo factors `r`, keeps postings where `dt_db ≈ r·dt_q`, rescales the query offset by `r`, and votes — the ratio `r = dt_db/dt_q` **is** the tempo. Votes stay high and roughly flat across ±10 % tempo (where exact hashing collapses ~50×), and the detected tempo is reported.
+
+`afp_pl lookup` is the **primary serving path** (web API + mix scanner), sharing the row engine's confidence gate (vote floor + 2× margin over a different-track runner-up). The builder also **prunes pathologically common "hot" hashes** (low-frequency bass bins `f1<8 or f2<8`, and octave pairs `|f2−2·f1|≤1`; the same guard runs at ingest via `is_hot_hash`).
 
 Measured on a real 5,000-track / 408 M-landmark catalog:
 
